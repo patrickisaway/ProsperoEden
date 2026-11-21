@@ -1,0 +1,41 @@
+<rml>
+<head>
+  <title>Lichii</title>
+  <link type="text/rcss" href="lichii.rcss"/>
+</head>
+<body>
+  <div id="header">
+    <img id="logo" src="icons/lichii-logo.tga" width="142" height="64" alt=""/>
+    <div id="tabs">
+      <span id="tab-games" class="tab active">Games</span>
+      <span id="tab-settings" class="tab">Settings</span>
+    </div>
+    <span id="clock">--:--</span>
+  </div>
+
+  <div id="games-view">
+    <div id="carousel-row"></div>
+    <div id="details">
+      <span id="game-title"></span>
+      <span id="game-meta"></span>
+    </div>
+    <span id="message"></span>
+    <div id="empty" class="hidden">
+      <span class="empty-title">No games yet</span>
+      <span class="empty-body">Put NUP, NSP or XCI files in /data/lichii/roms or /data/lichii-new/roms, on their own or each in a folder of its own, then reopen Lichii.</span>
+    </div>
+  </div>
+
+  <div id="settings-view" class="hidden">
+    <div id="categories"></div>
+    <div id="panel">
+      <span id="page-title"></span>
+      <span id="page-position"></span>
+      <div id="rows"></div>
+    </div>
+    <div id="description"></div>
+  </div>
+
+  <div id="footer"><div id="hints"></div></div>
+</body>
+</rml>

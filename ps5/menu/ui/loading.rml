@@ -1,0 +1,14 @@
+<rml>
+<head>
+  <title>Lichii</title>
+  <link type="text/rcss" href="lichii.rcss"/>
+</head>
+<body>
+  <img id="loading-logo" src="icons/lichii-logo.tga" width="142" height="64" alt=""/>
+  <img id="loading-cover" src="icons/lichii-cover.tga" width="320" height="320" alt=""/>
+  <span id="loading-title"></span>
+  <span id="loading-status">Starting</span>
+  <div id="loading-track"><div id="loading-fill"></div></div>
+  <span id="loading-count"></span>
+</body>
+</rml>
