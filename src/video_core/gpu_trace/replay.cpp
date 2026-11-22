@@ -152,6 +152,11 @@ private:
     std::unordered_map<u64, std::vector<u64>> device_pages;
 
     nlohmann::json frames = nlohmann::json::array();
+    std::vector<u8> pixels;
+    std::promise<bool> captured;
+    std::future<bool> capture_done;
+    bool capture_pending = false;
+    u32 missed = 0;
     Clock::time_point last_frame;
     u32 presents = 0;
     bool stop = false;
@@ -285,9 +290,12 @@ bool Replayer::BringUp(std::string& error) {
     Service::Nvidia::Devices::g_nx2_driver = switch2;
 
     system.Initialize();
-    window = std::make_unique<HeadlessWindow>(config.value("width", 1920u),
-                                              config.value("height", 1080u));
-    if (system.InitializeForGpuReplay(*window, program_id) != Core::SystemResultStatus::Success) {
+    if (options.window == nullptr) {
+        window = std::make_unique<HeadlessWindow>(config.value("width", 1920u),
+                                                  config.value("height", 1080u));
+    }
+    if (system.InitializeForGpuReplay(options.window != nullptr ? *options.window : *window,
+                                      program_id) != Core::SystemResultStatus::Success) {
         error = "the GPU could not start (is a Vulkan device available?)";
         return false;
     }
@@ -528,17 +536,48 @@ bool Replayer::Present(const Record& record, std::string& error) {
     system.GPU().RunInOrder([&drained] { drained.set_value(); });
     drained.get_future().wait();
 
-    std::vector<u8> pixels(size_t{width} * height * 4);
-    std::promise<bool> captured;
-    auto done = captured.get_future();
-    system.GPU().Renderer().RequestScreenshot(
-        pixels.data(), [&captured](bool) { captured.set_value(true); },
-        Layout::DefaultFrameLayout(width, height));
-    system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
-    if (done.wait_for(std::chrono::seconds{120}) != std::future_status::ready) {
-        error = fmt::format("present {} was never composited", presents);
+    if (options.timing_only) {
+        system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
+        const auto now = Clock::now();
+        frames.push_back({
+            {"index", presents},
+            {"ms", std::chrono::duration<double, std::milli>(now - last_frame).count()},
+        });
+        last_frame = now;
+        if (++presents >= options.max_frames && options.max_frames != 0) {
+            stop = true;
+        }
+        return true;
+    }
+    // A present the renderer does not composite (seen on the console) leaves its request for
+    // the next one: that frame is left out, and the request and its buffer are kept.
+    if (!capture_pending) {
+        pixels.assign(size_t{width} * height * 4, 0);
+        captured = std::promise<bool>{};
+        capture_done = captured.get_future();
+        capture_pending = true;
+        system.GPU().Renderer().RequestScreenshot(
+            pixels.data(), [this](bool) { captured.set_value(true); },
+            Layout::DefaultFrameLayout(width, height));
+    } else if (pixels.size() != size_t{width} * height * 4) {
+        error = fmt::format("present {} changed size while a capture was pending", presents);
         return false;
     }
+    system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
+    if (capture_done.wait_for(std::chrono::seconds{3}) != std::future_status::ready) {
+        LOG_WARNING(HW_GPU, "GPU trace: present {} was not composited", presents);
+        frames.push_back({{"index", presents}, {"file", ""}, {"hash", "none"}, {"ms", 0.0}});
+        if (++missed > 32) {
+            error = fmt::format("present {} and 32 others were never composited", presents);
+            return false;
+        }
+        ++presents;
+        if (options.max_frames != 0 && presents >= options.max_frames) {
+            stop = true;
+        }
+        return true;
+    }
+    capture_pending = false;
     const auto now = Clock::now();
     for (size_t i = 0; i < pixels.size(); i += 4) {
         std::swap(pixels[i], pixels[i + 2]);

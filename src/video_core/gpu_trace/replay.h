@@ -10,7 +10,10 @@
 
 namespace Core {
 class System;
+namespace Frontend {
+class EmuWindow;
 }
+} // namespace Core
 
 namespace VideoCommon::GpuTrace {
 
@@ -25,6 +28,10 @@ struct ReplayOptions {
     std::filesystem::path record;
     u32 record_from = 0;
     u32 record_presents = 0;
+    /// The window to present to (a console has no headless surface); null for a headless one.
+    Core::Frontend::EmuWindow* window = nullptr;
+    /// No frame captures: frames.json gets each present's time alone, the GPU threads' own pace.
+    bool timing_only = false;
 };
 
 /// Replays a GPU trace without a window: restores the snapshot, feeds the recorded records

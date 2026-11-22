@@ -370,7 +370,35 @@ void Maxwell3D::ConsumeSinkImpl(Core::System& system) {
     method_sink.clear();
 }
 
+// register_count is stored and dirtied. Nothing a draw resolves reads it.
+// reserved[0] and reserved[1] are the shader id and still end the chain.
+bool IsShaderRegisterCount(u32 method) {
+    constexpr u32 base = MAXWELL3D_REG_INDEX(pipelines);
+    constexpr u32 words = sizeof(Maxwell3D::Regs::Pipeline) / sizeof(u32);
+    constexpr u32 register_count_word =
+        offsetof(Maxwell3D::Regs::Pipeline, register_count) / sizeof(u32);
+    static_assert(register_count_word == 3);
+    if (method < base) {
+        return false;
+    }
+    const u32 delta = method - base;
+    if (delta >= Maxwell3D::Regs::MaxShaderProgram * words) {
+        return false;
+    }
+    return delta % words == register_count_word;
+}
+
+// Nothing a draw resolves reads these words. The value is still stored.
+bool IsConstantColorRendering(u32 method) {
+    constexpr u32 base = MAXWELL3D_REG_INDEX(const_color_rendering);
+    constexpr u32 words = sizeof(Maxwell3D::Regs::ConstantColorRendering) / sizeof(u32);
+    return method >= base && method < base + words;
+}
+
 bool Maxwell3D::IsFastDrawParameter(u32 method) {
+    if (IsShaderRegisterCount(method) || IsConstantColorRendering(method)) {
+        return true;
+    }
     switch (method) {
     case MAXWELL3D_REG_INDEX(const_buffer.size):
     case MAXWELL3D_REG_INDEX(const_buffer.address_high):
@@ -388,7 +416,7 @@ bool Maxwell3D::IsFastDrawParameter(u32 method) {
     default:
         return DrawManager::IsInstanceLoopMethod(method) || IsFastDrawDeltaMethod(method) ||
                IsFastDrawVertexBuffer(method) || IsFastDrawVertexFormat(method) ||
-               IsFastDrawQueryMethod(method);
+               IsFastDrawQueryMethod(method) || IsFastDrawReportOperand(method);
     }
 }
 
@@ -396,8 +424,30 @@ bool Maxwell3D::IsFastDrawQueryMethod(u32 method) {
     // Neither is in what a delta draw keeps: the draw manager asks ShouldExecute for every draw,
     // every draw resumes the counters and host conditional rendering (NotifySegment,
     // CounterEnable), and a resolve that leaves the render pass ends the delta chain there.
+    // A report or semaphore release writes guest memory, which ProcessQueryGet notes as constant
+    // data: a delta draw that reads texture handles there takes the full path (Lichii #974).
     return method == MAXWELL3D_REG_INDEX(clear_report_value) ||
-           method == MAXWELL3D_REG_INDEX(render_enable.mode);
+           method == MAXWELL3D_REG_INDEX(render_enable.mode) ||
+           method == MAXWELL3D_REG_INDEX(report_semaphore.query);
+}
+
+bool Maxwell3D::IsFastDrawReportOperand(u32 method) {
+    // SET_MME_MEM_ADDRESS_A/B and the data RAM address: only the macro engine's memory reads use
+    // them, and what a macro does with the words reaches the engine as writes of its own.
+    constexpr u32 MmeMemAddressA = 0x154;
+    constexpr u32 MmeDataRamAddress = 0x156;
+    if (method >= MmeMemAddressA && method <= MmeDataRamAddress) {
+        return true;
+    }
+    switch (method) {
+    // Only the report_semaphore.query method reads them.
+    case MAXWELL3D_REG_INDEX(report_semaphore.address_high):
+    case MAXWELL3D_REG_INDEX(report_semaphore.address_low):
+    case MAXWELL3D_REG_INDEX(report_semaphore.payload):
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool Maxwell3D::IsFastDrawVertexFormat(u32 method) {
@@ -1059,6 +1109,12 @@ void Maxwell3D::ProcessQueryGet() {
         static_cast<VideoCommon::QueryType>(regs.report_semaphore.query.report.Value());
     const u32 payload = regs.report_semaphore.payload;
     const u32 subreport = regs.report_semaphore.query.sub_report;
+    if (VideoCommon::Nx2FastDraw::Enabled()) {
+        // The release lands in guest memory: a short one writes the payload, a long one the
+        // 16-byte report.
+        const u64 bytes = regs.report_semaphore.query.short_query != 0 ? 4 : 16;
+        NoteFastDrawConstantData(sequence_address, sequence_address + bytes);
+    }
     switch (regs.report_semaphore.query.operation) {
     case Regs::ReportSemaphore::Operation::Release:
         if (regs.report_semaphore.query.short_query != 0) {

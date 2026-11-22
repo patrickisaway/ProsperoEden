@@ -342,6 +342,8 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     Core::Memory::Memory* process_memory = registered_processes[asid.id];
     size_t start_page_d = address >> Memory::LICHII_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::LICHII_PAGESIZE) >> Memory::LICHII_PAGEBITS;
+    // (the pages are taken by their place in the emulated physical memory below)
+    process_memory->KeepInPlace(Common::ProcessAddress(virtual_address), num_pages * Memory::LICHII_PAGESIZE);
     std::scoped_lock lk(kept_mutex, mapping_guard);
 
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages);

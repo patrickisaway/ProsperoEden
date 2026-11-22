@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 #include <fmt/format.h>
 #include "common/cpu_features.h"
+#include "common/host_memory.h"
 #include "common/logging.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_process.h"
@@ -116,6 +118,71 @@ s64 g_window_ns{};
 u64 g_window_presents{};
 std::array<Snapshot<CoreFields>, Core::Hardware::NUM_CPU_CORES> g_cores_previous{};
 std::array<Snapshot<CoreFields>, Core::Hardware::NUM_CPU_CORES> g_cores_frame_previous{};
+
+// EDEN_NX2_CHAIN_TRACE=<file>: every switch, state change with the thread that caused it, JIT run and present goes
+// to a ring, written to the file once EDEN_NX2_CHAIN_TRACE_AT seconds (default 150) after the first present.
+// tools/nx2/chain_trace.py follows each frame back from its present through the wake-ups.
+enum class Chain : u8 { Switch = 1, State, Present, Run, Fault };
+struct ChainEvent {
+    u64 ticks;
+    u32 a;
+    u32 b;
+    u32 c;
+    u8 kind;
+    u8 core;
+    u16 extra;
+};
+static_assert(sizeof(ChainEvent) == 24);
+constexpr u64 ChainEvents = u64{1} << 21;
+std::atomic<ChainEvent*> g_chain{};
+std::atomic<u64> g_chain_next{};
+std::atomic<u64> g_chain_write_at{};
+
+u32 ChainId(KThread* thread) {
+    return thread != nullptr && !thread->IsDummyThread() && thread->GetOwnerProcess() != nullptr
+               ? static_cast<u32>(thread->GetThreadId())
+               : 0;
+}
+
+void ChainAdd(Chain kind, u32 a, u32 b, u32 c, size_t core, u16 extra) {
+    ChainEvent* const ring = g_chain.load(std::memory_order_acquire);
+    if (ring == nullptr) {
+        return;
+    }
+    ring[g_chain_next.fetch_add(1, std::memory_order_relaxed) % ChainEvents] = {
+        static_cast<u64>(Common::g_wall_clock.GetCNTPCT()), a, b, c, static_cast<u8>(kind), static_cast<u8>(core), extra};
+}
+
+void ChainPresent(u32 thread) {
+    // (read here: a frontend may set the environment after static initialization)
+    static const char* const g_chain_path = std::getenv("EDEN_NX2_CHAIN_TRACE");
+    if (g_chain_path == nullptr || g_chain_path[0] == 0) {
+        return;
+    }
+    const u64 now = static_cast<u64>(Common::g_wall_clock.GetCNTPCT());
+    u64 at = g_chain_write_at.load(std::memory_order_relaxed);
+    if (at == 0) {
+        const char* const seconds = std::getenv("EDEN_NX2_CHAIN_TRACE_AT");
+        const u64 wait = seconds != nullptr ? std::strtoull(seconds, nullptr, 10) : 150;
+        if (g_chain_write_at.compare_exchange_strong(at, now + wait * Common::g_wall_clock.GetGuestCNTFRQ())) {
+            g_chain.store(new ChainEvent[ChainEvents]{}, std::memory_order_release);
+        }
+    } else if (at != ~u64{0} && now >= at && g_chain_write_at.compare_exchange_strong(at, ~u64{0})) {
+        // A writer may still be in the ring: it is never freed.
+        ChainEvent* const ring = g_chain.exchange(nullptr, std::memory_order_acq_rel);
+        const u64 next = g_chain_next.load(std::memory_order_relaxed);
+        if (std::FILE* const file = std::fopen(g_chain_path, "wb")) {
+            const u64 header[4]{0x4e49414843u, Common::g_wall_clock.GetGuestCNTFRQ(), next, ChainEvents};
+            std::fwrite(header, sizeof(header), 1, file);
+            std::fwrite(ring, sizeof(ChainEvent), ChainEvents, file);
+            std::fclose(file);
+            LOG_INFO(Kernel, "Chain trace: {} events so far, the last {} written to {}", next,
+                     std::min(next, ChainEvents), g_chain_path);
+        }
+        return;
+    }
+    ChainAdd(Chain::Present, thread, 0, 0, 0, 0);
+}
 
 // For totals only one thread writes at a time: no locked instruction.
 void Add(std::atomic<u64>& total, u64 amount) {
@@ -329,6 +396,15 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
             u64 fastmem_recompiles) {
     const RunTally& run = t_run;
     const u64 ticks = end - start;
+#ifdef __PROSPERO__
+    // (the console's guest memory faults on this host thread since its last run ended: in the JIT, mostly)
+    if (const u64 ns = Common::Ps5TakeFaultNs(); ns != 0 && g_chain.load(std::memory_order_relaxed) != nullptr) {
+        ChainAdd(Chain::Fault, ChainId(thread), 0,
+                 static_cast<u32>(ns * Common::g_wall_clock.GetGuestCNTFRQ() / 1'000'000'000), core, 0);
+    }
+#endif
+    ChainAdd(Chain::Run, ChainId(thread), static_cast<u32>(run.memory_ticks), static_cast<u32>(ticks), core,
+             exit == Exit::Svc ? static_cast<u16>(svc) : static_cast<u16>(0x100 + static_cast<u32>(exit)));
     if (core < g_cores.size()) {
         auto& c = g_cores[core];
         Add(c[CoreJit], ticks);
@@ -373,6 +449,8 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
 }
 
 void OnSwitch(KThread* from, KThread* to, s64 now, s64 from_ticks) {
+    ChainAdd(Chain::Switch, ChainId(from), ChainId(to), 0, static_cast<size_t>(to->GetCurrentCore()),
+             from->GetState() == ThreadState::Runnable);
     if (Counters* c = Get(from)) {
         if (from_ticks > 0) {
             AddShared(c->totals[OnCore], static_cast<u64>(from_ticks));
@@ -391,12 +469,14 @@ void OnSwitch(KThread* from, KThread* to, s64 now, s64 from_ticks) {
     }
 }
 
-void OnStateChanged(KThread* thread, s64 now, bool was_waiting, bool now_runnable,
+void OnStateChanged(KThread* thread, KThread* waker, s64 now, bool was_waiting, bool now_runnable,
                     bool now_waiting) {
     Counters* const c = Get(thread);
     if (c == nullptr) {
         return;
     }
+    ChainAdd(Chain::State, ChainId(thread), ChainId(waker), c->svc.load(std::memory_order_relaxed), 0,
+             static_cast<u16>(was_waiting | now_runnable << 1 | now_waiting << 2));
     if (const s64 since = c->wait_since.exchange(0, std::memory_order_relaxed);
         was_waiting && since != 0) {
         const size_t kind = c->wait_kind.load(std::memory_order_relaxed);
@@ -510,6 +590,7 @@ void OnPresent(KThread* client) {
         g_frame_ms[ms].fetch_add(1, std::memory_order_relaxed);
     }
     g_presents.fetch_add(1, std::memory_order_relaxed);
+    ChainPresent(ChainId(client));
     if (Counters* c = Get(client)) {
         AddShared(c->totals[Presents], 1);
     }

@@ -197,6 +197,10 @@ struct UserConfig {
     /// Useful for compacting bits into the page table and should be used as part of `page_table_pointer_mask`.
     std::optional<std::uint8_t> page_table_sign_extension = std::nullopt;
 
+    /// Where writes look a page up: this many bytes after `page_table` (0: in the same entries as reads). A host
+    /// that keeps two plain tables, one a kind of access, needs no marked bit, mask or sign extension.
+    std::uint32_t page_table_write_displacement = 0;
+
     /// Counter-timer frequency register. The value of the register is not interpreted by
     /// dynarmic.
     std::uint32_t cntfrq_el0 = 600000000;

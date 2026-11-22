@@ -44,8 +44,32 @@ if [[ $(git -C "$mihawkgen" rev-parse HEAD 2>/dev/null) != "$mihawkgen_revision"
 fi
 export PS5_LICHII_MIHAWKGEN="$mihawkgen"
 build="$root/build/ps5"
+# Profile-guided optimisation (docs/ps5/pgo.md). PS5_PGO=gen builds an instrumented title in build/ps5-pgo-gen and
+# puts it in dist/ (run it, fetch its .profraw files, merge them into .deps/ps5-pgo/lichii.profdata); any other
+# build uses that profile when the file is there.
+pgo_link=()
+# RADV: the release archive, or ps5/tools/build-radv-pgo.sh's for the same mode when it has been built
+radv="$root/.deps/radv-release/lib/libvulkan_radeon.ps5.a"
+flags="-fno-omit-frame-pointer -ffunction-sections -fdata-sections -march=znver2"
+profile="$root/.deps/ps5-pgo/lichii.profdata"
+if [[ ${PS5_PGO:-} == gen ]]; then
+    build="$root/build/ps5-pgo-gen"
+    flags+=" -fprofile-generate"
+    # (the console target's objects name the runtime themselves, as libclang_rt.profile_nosubmission.a)
+    [[ -f $root/.deps/radv-pgo-gen/lib/libvulkan_radeon.ps5.a ]] && radv="$root/.deps/radv-pgo-gen/lib/libvulkan_radeon.ps5.a"
+    export PS5_PGO_RUNTIME="$root/.deps/ps5-profile-rt/libclang_rt.profile_nosubmission.a"
+    pgo_link=(-DCMAKE_EXE_LINKER_FLAGS="-L$root/.deps/ps5-profile-rt")
+    [[ -f $PS5_PGO_RUNTIME ]] || { echo "build.sh: no $PS5_PGO_RUNTIME (docs/ps5/pgo.md)" >&2; exit 2; }
+elif [[ -f $profile && ${PS5_PGO:-} != off ]]; then
+    # (under a name from its contents: a new profile changes every compile command, so everything is rebuilt)
+    used="$root/.deps/ps5-pgo/use-$(sha256sum "$profile" | cut -c1-12).profdata"
+    [[ -f $used ]] || cp "$profile" "$used"
+    profile=$used
+    [[ -f $root/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a ]] && radv="$root/.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a"
+    flags+=" -fprofile-use=$profile -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin"
+fi
 cmake -S "$root" -B "$build" -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE="$root/ps5/cmake/ps5-toolchain.cmake" -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=OFF -DLICHII_PS5=ON \
+    -DCMAKE_TOOLCHAIN_FILE="$root/ps5/cmake/ps5-toolchain.cmake" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" "${pgo_link[@]}" -DENABLE_LTO=OFF -DLICHII_PS5=ON \
     -DCPM_SOURCE_CACHE="$root/.deps/cpm" \
     -DENABLE_QT=OFF -DLICHII_CMD=OFF -DLICHII_ROOM=OFF -DLICHII_ROOM_STANDALONE=OFF -DLICHII_TESTS=OFF \
     -DBUILD_TESTING=OFF -DDYNARMIC_TESTS=OFF -DENABLE_OPENGL=OFF -DENABLE_CUBEB=OFF -DENABLE_WEB_SERVICE=OFF \
@@ -58,7 +82,7 @@ cmake -S "$root" -B "$build" -G Ninja \
     -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF \
     -DSDL_RENDER=OFF -DSDL_GPU=OFF -DSDL_VULKAN=OFF -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF \
     -DDYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=OFF \
-    -DLICHII_PS5_VULKAN="$root/../PS5_Vulkan" -DLICHII_PS5_RADV_ARCHIVE="$root/.deps/radv-release/lib/libvulkan_radeon.ps5.a"
+    -DLICHII_PS5_VULKAN="$root/../PS5_Vulkan" -DLICHII_PS5_RADV_ARCHIVE="$radv"
 targets=("$@")
 (( ${#targets[@]} )) || targets=(lichii-ps5)
 cmake --build "$build" --target "${targets[@]}" -j "$(nproc)"

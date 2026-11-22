@@ -14,6 +14,10 @@ Games are named by a code made from their program id: `T-`, the id's second digi
 | [jit-warmup.md](jit-warmup.md) | JIT warm-up from last session's blocks, per core (Lichii #1225): T-4C3F0 numbers, memory |
 | [jit-shared-cache.md](jit-shared-cache.md) | One JIT code cache for all cores (Lichii #2101): what broke on the console, what to try next |
 | [fritchii-picks.md](fritchii-picks.md) | The Fritchii changes taken onto Lichii: files, off switches, what to do on a Lichii merge |
+| [critical-path.md](critical-path.md) | What the frame waits for: the delay test and the frame trace, the JIT's plain tables and fastmem window, and which thread sets the frame in each game |
+| [kernel-calls.md](kernel-calls.md) | **The rule for anything that maps memory on the console: map freely, unmap rarely, do it in big ranges.** What each call costs (map, protect, unmap, reserve), and what follows for the window, faults and the packer |
+| [gpu-replay.md](gpu-replay.md) | GPU trace replay on the console: recording, replaying, what it measures, the first findings |
+| [pgo.md](pgo.md) | Profile-guided optimisation: the profile runtime for the console, collecting, using |
 | [measuring.md](measuring.md) | The field test, the numbers to report, and the traps in measuring |
 | [diagnostics.md](diagnostics.md) | The switches and the summary scripts |
 | [gpu-thread.md](gpu-thread.md) | Why the average sits near 38 ms a frame |

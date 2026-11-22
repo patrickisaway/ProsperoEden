@@ -46,6 +46,9 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <unordered_map>
+#include <shared_mutex>
+#include <limits>
 #include <thread>
 #include <fmt/format.h>
 #include "common/host_memory.h"
@@ -64,6 +67,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <ps5platform/context.h>
+#include <ps5platform/kernel.h>
 #include <ps5platform/klog.h>
 #include <ps5platform/shm.h>
 #define ZSTD_STATIC_LINKING_ONLY // (a decompression context in static storage: the fault handler unpacks)
@@ -88,7 +92,7 @@ struct Ps5PackState {
     explicit Ps5PackState(size_t units)
         : cold(new u64[(units + 63) / 64]()), packed(new u32[units]()), packed_size(new u16[units]()),
           wait(new u8[units]()), level(new u8[units]()), unpackable(new u64[(units + 63) / 64]()),
-          swapped(new u32[units]()), moves(new u16[units]()), hash(new u64[units]()) {}
+          swapped(new u32[units]()), moves(new u16[units]()), hash(new u64[units]()), gone(new u8[units]()) {}
     std::unique_ptr<u64[]> cold;       // a bit per unit backed and no-access since the last pass
     std::unique_ptr<u32[]> packed;     // the store page + 1 where a packed unit's bytes are, 0 when not packed
     std::unique_ptr<u16[]> packed_size; // their packed (zstd) size
@@ -101,6 +105,7 @@ struct Ps5PackState {
     // The content hash (Ps5Hash) of a unit's bytes when it was last packed or swapped out, 0 before: the learned
     // prefetch finds units by it, as the swap store does.
     std::unique_ptr<u64[]> hash;
+    std::unique_ptr<u8[]> gone; // why a unit was last given back whole: 0 never, 1 zero at a pass, 2 cleared for the guest
 };
 constexpr size_t PS5_PACK_MIN_RANGE = size_t{1} << 30;
 // Every live HostMemory's range (the emulator holds several at once): base 0 is a free slot.
@@ -109,9 +114,26 @@ struct Ps5GuestRange {
     std::atomic<std::atomic<u64>*> committed{}; // (a bit per 64 KiB unit backed now, for the zero trim)
     std::atomic<Ps5PackState*> pack{};
     std::atomic<bool> exec{}; // (a JIT's code cache: its units are backed read, write and execute)
+    // (diagnostics) new units backed here since the memory line, and the last one's fault: address, code, write
+    std::atomic<u64> new_units{}, last_address{}, last_rip{};
+    // The packed range's units are backed here and not by the platform library (Ps5Back): the direct memory + 1 of
+    // each, 0 while it has none, and the protection it was last given (0xff: not known).
+    std::atomic<std::atomic<s64>*> direct{};
+    std::atomic<std::atomic<u8>*> given{};
 };
 constexpr size_t PS5_MAX_GUEST_RANGES = 256;
 Ps5GuestRange g_ps5_guest_ranges[PS5_MAX_GUEST_RANGES];
+// The direct memory + 1 of an own unit (Ps5Back), 0 for one that has none or is the platform library's.
+s64 Ps5OwnDirect(uintptr_t unit) {
+    for (const Ps5GuestRange& range : g_ps5_guest_ranges) {
+        const uintptr_t base = range.base.load(std::memory_order_acquire);
+        if (base != 0 && unit - base < range.size.load(std::memory_order_acquire)) {
+            const auto* const direct = range.direct.load(std::memory_order_acquire);
+            return direct != nullptr ? direct[(unit - base) / PS5_COMMIT_UNIT].load(std::memory_order_acquire) : 0;
+        }
+    }
+    return 0;
+}
 // Held while a unit is backed, checked for zeros or given back: a unit the trim checks is read only meanwhile, and a
 // write to it waits here, then finds it given back (and backs it again, zero) or writable again. One lock for 64 units
 // (a word of Ps5PackState's bit arrays), hashed into a table: faults in different parts of guest memory, and the
@@ -136,6 +158,15 @@ std::atomic<uintptr_t> g_ps5_next_hint{0x80'0000'0000};
 std::mutex g_ps5_released_mutex;
 std::vector<uintptr_t> g_ps5_released;
 
+// On; EDEN_PS5_OWN_UNITS=0 leaves the packed range's units to the platform library, as before.
+bool Ps5OwnUnitsWanted() {
+    static const bool wanted = [] {
+        const char* const value = std::getenv("EDEN_PS5_OWN_UNITS");
+        return !(value != nullptr && value[0] == '0');
+    }();
+    return wanted;
+}
+
 void Ps5AddRange(uintptr_t base, uintptr_t size, bool exec = false) {
     const size_t words = (size / PS5_COMMIT_UNIT + 63) / 64;
     for (Ps5GuestRange& range : g_ps5_guest_ranges) {
@@ -145,6 +176,11 @@ void Ps5AddRange(uintptr_t base, uintptr_t size, bool exec = false) {
             delete[] range.committed.exchange(new std::atomic<u64>[words](), std::memory_order_acq_rel);
             delete range.pack.exchange(size >= PS5_PACK_MIN_RANGE ? new Ps5PackState(size / PS5_COMMIT_UNIT) : nullptr,
                                        std::memory_order_acq_rel);
+            const bool own = size >= PS5_PACK_MIN_RANGE && !exec && Ps5OwnUnitsWanted();
+            delete[] range.direct.exchange(own ? new std::atomic<s64>[size / PS5_COMMIT_UNIT]() : nullptr,
+                                           std::memory_order_acq_rel);
+            delete[] range.given.exchange(own ? new std::atomic<u8>[size / PS5_COMMIT_UNIT]() : nullptr,
+                                          std::memory_order_acq_rel);
             range.exec.store(exec, std::memory_order_release);
             if (range.base.compare_exchange_strong(free, base, std::memory_order_acq_rel)) {
                 if (size >= PS5_PACK_MIN_RANGE && !exec) {
@@ -461,9 +497,754 @@ bool Ps5FetchUnit(Ps5FaultScratch& scratch, size_t packed_bytes, size_t slot) {
 
 // Under the trim mutex: the fetched bytes, back in the unit (backed again, read-write). Committed with them: a unit
 // backed first and filled after would show other threads zeros (or the memory's last use) and lose their writes.
+
+// ---- The fastmem window (EDEN_PS5_FASTMEM=1; docs/ps5/critical-path.md) ---------------------------------------
+// The guest's address space, reserved once, where the JIT reads and writes guest memory with one instruction. A
+// 16 KiB page of it is a second view of the page of the guest's DRAM mapped there, made when it is first touched.
+// Only guest mappings whose address and DRAM offset differ by a multiple of 16 KiB can be shown this way, and only
+// the first of a DRAM page's mappings; the rest is left reserved, and the JIT falls back to its page table lookup at
+// the instruction that touches it. A view follows its unit: none while the unit is given back, packed or swapped
+// out (the view goes before the unit does), no access while it is cold, read only while the pass looks at it.
+// Every view and level changes under its unit's lock.
+extern "C" int32_t sceKernelVirtualQuery(const void* address, int flags, void* info, size_t info_size);
+extern "C" int32_t sceKernelMprotect(const void* address, size_t length, int protection);
+extern "C" bool (*dynarmic_fault_prehook)(int, siginfo_t*, void*);
+constexpr uintptr_t PS5_WINDOW_PAGE = 0x4000;
+// Where the window is: reserved once, before any touch-backed range (Ps5PlaceWindow), low in the part of the
+// address space direct memory maps into (about 0x10_0000_0000 to 0x100_0000_0000), with the touch-backed ranges
+// handed out above it. 0: none.
+// 256 GiB: the guest's code, alias, stack and heap regions are under it (T-44860's heap is at 0x21_0620_0000 and
+// ends under 0x23_0000_0000); an address past it takes the JIT's range check to the callbacks.
+constexpr uintptr_t PS5_WINDOW_BYTES = uintptr_t{1} << Common::Ps5WindowBits;
+uintptr_t g_ps5_window_place = 0;
+std::atomic<bool> g_ps5_window_taken{};
+// On; EDEN_PS5_FASTMEM=0 turns the window off (the JIT then takes its plain tables for every access).
+bool Ps5FastmemWanted() {
+    static const bool wanted = [] {
+        const char* const value = std::getenv("EDEN_PS5_FASTMEM");
+        return !(value != nullptr && value[0] == '0');
+    }();
+    return wanted;
+}
+constexpr size_t PS5_WINDOW_LEAF = 4096; // (pages a leaf: 64 MiB of the window)
+struct Ps5WindowPage {
+    std::atomic<u32> backing{}; // the DRAM's 16 KiB page shown here + 1, 0 for none
+    std::atomic<u8> guest{};    // the guest's access to its four 4 KiB pages: bit 2i read, bit 2i+1 write
+    std::atomic<u8> shown{};    // a view is mapped here
+    std::atomic<u8> parts{};    // the 4 KiB pages of it the guest has mapped (bit i)
+    // Its mapped pages do not share one console page (two mappings meet here and one is not a moved page, or the
+    // guest's memory does not line up): no view while any of them stays mapped.
+    std::atomic<u8> dead{};
+    std::atomic<u32> next{};    // another window page showing the same DRAM page + 1 (a second mapping: a stack)
+};
+struct Ps5Window {
+    uintptr_t base{}, size{}, backing_base{}, backing_size{};
+    uintptr_t arena_begin{}; // (offset in the backing) where the moved ranges' pages start: past the guest's DRAM
+    std::unique_ptr<std::atomic<Ps5WindowPage*>[]> leaves;
+    std::unique_ptr<std::atomic<u32>[]> reverse; // by DRAM page: the first window page showing it + 1 (then next)
+    std::unique_ptr<std::atomic<u8>[]> level;    // by DRAM unit: 0 not backed, 1 no access, 2 read, 3 read and write
+    std::shared_mutex map_mutex;                 // Map and Unmap alone; Protect with other Protects
+    std::atomic<u64> shows{}, hides{}, faults{}, mirrored{}, skipped{}, protects{}, protect_calls{};
+    // What a fault in the window came to: 0 a view made, 1 its unit brought back, 2 no mapping shown here, 3 the
+    // guest's own protection (4 on a write), 5 no view could be made, 6 shown already.
+    std::atomic<u64> outcome[7]{};
+    std::atomic<u64> left_out[3]{}; // (diagnostics) window pages a Map left dead, by why
+    std::atomic<u64> dead_faults[6]{}; // (diagnostics) faults on pages with no view, by why
+    std::atomic<u64> excluded{};       // window pages taken out for the GPU's caching
+    std::unique_ptr<std::atomic<u32>[]> unmapped; // (diagnostics) faults with no mapping shown, by 64 MiB of window
+    Ps5WindowPage* Find(size_t page) const {
+        if (page / PS5_WINDOW_LEAF >= size / PS5_WINDOW_PAGE / PS5_WINDOW_LEAF) {
+            return nullptr;
+        }
+        Ps5WindowPage* const leaf = leaves[page / PS5_WINDOW_LEAF].load(std::memory_order_acquire);
+        return leaf != nullptr ? leaf + page % PS5_WINDOW_LEAF : nullptr;
+    }
+};
+constexpr size_t PS5_MAX_WINDOWS = 4;
+std::atomic<Ps5Window*> g_ps5_windows[PS5_MAX_WINDOWS];
+
+Ps5Window* Ps5WindowOfBacking(uintptr_t address) {
+    for (const auto& slot : g_ps5_windows) {
+        Ps5Window* const window = slot.load(std::memory_order_acquire);
+        if (window != nullptr && address - window->backing_base < window->backing_size) {
+            return window;
+        }
+    }
+    return nullptr;
+}
+
+// The guest's access with the pages it has not mapped left out of the count: they are padding of a moved range
+// (Ps5ArenaAllocate), which nothing else holds.
+u8 Ps5WindowGuest(const Ps5WindowPage& record) {
+    u8 guest = record.guest.load(std::memory_order_relaxed);
+    const u8 parts = record.parts.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < 4; ++i) {
+        if ((parts >> i & 1) == 0) {
+            guest |= static_cast<u8>(3u << (2 * i));
+        }
+    }
+    return guest;
+}
+
+// What a view may allow: the least of what the guest gives its four pages and what the unit's level gives.
+int Ps5WindowProtection(u8 guest, u8 level) {
+    const bool read = (guest & 0x55) == 0x55 && level >= 2;
+    const bool write = read && (guest & 0xAA) == 0xAA && level >= 3;
+    return (read ? PS5_SHM_READ : 0) | (write ? PS5_SHM_WRITE : 0);
+}
+
+// The unit's views take the level's access. (The unit's lock is held.)
+void Ps5WindowLevel(void* unit_pointer, int protection) {
+    const auto unit = reinterpret_cast<uintptr_t>(unit_pointer);
+    Ps5Window* const window = Ps5WindowOfBacking(unit);
+    if (window == nullptr) {
+        return;
+    }
+    const size_t page = (unit - window->backing_base) / PS5_WINDOW_PAGE;
+    const u8 level = (protection & PS5_SHM_WRITE) ? 3 : ((protection & PS5_SHM_READ) ? 2 : 1);
+    window->level[page / 4].store(level, std::memory_order_relaxed);
+    for (size_t i = 0; i < 4; ++i) {
+        for (u32 shown_at = window->reverse[page + i].load(std::memory_order_relaxed); shown_at != 0;) {
+            Ps5WindowPage* const record = window->Find(shown_at - 1);
+            if (record == nullptr) {
+                break;
+            }
+            if (record->shown.load(std::memory_order_relaxed) != 0) {
+                sceKernelMprotect(reinterpret_cast<void*>(window->base + (shown_at - 1) * PS5_WINDOW_PAGE),
+                                  PS5_WINDOW_PAGE, Ps5WindowProtection(Ps5WindowGuest(*record), level));
+            }
+            shown_at = record->next.load(std::memory_order_relaxed);
+        }
+    }
+}
+
+// The unit's views go, before its memory does. (The unit's lock is held.)
+void Ps5WindowHide(void* unit_pointer) {
+    const auto unit = reinterpret_cast<uintptr_t>(unit_pointer);
+    Ps5Window* const window = Ps5WindowOfBacking(unit);
+    if (window == nullptr) {
+        return;
+    }
+    const size_t page = (unit - window->backing_base) / PS5_WINDOW_PAGE;
+    window->level[page / 4].store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < 4; ++i) {
+        for (u32 shown_at = window->reverse[page + i].load(std::memory_order_relaxed); shown_at != 0;) {
+            Ps5WindowPage* const record = window->Find(shown_at - 1);
+            if (record == nullptr) {
+                break;
+            }
+            if (record->shown.exchange(0, std::memory_order_relaxed) != 0) {
+                ps5_shm_unmap(reinterpret_cast<void*>(window->base + (shown_at - 1) * PS5_WINDOW_PAGE),
+                              PS5_WINDOW_PAGE, PS5_SHM_KEEP_RESERVED);
+                window->hides.fetch_add(1, std::memory_order_relaxed);
+            }
+            shown_at = record->next.load(std::memory_order_relaxed);
+        }
+    }
+}
+
+// Views of the unit's pages that are mapped in the guest and not shown yet. (The unit's lock is held, and the unit
+// is backed.) The kernel names the direct memory behind the unit; a view is that memory mapped again.
+bool Ps5WindowShow(Ps5Window& window, size_t unit_index) {
+    const uintptr_t unit = window.backing_base + unit_index * PS5_COMMIT_UNIT;
+    const u8 level = window.level[unit_index].load(std::memory_order_relaxed);
+    const s64 own_direct = Ps5OwnDirect(unit);
+    bool all = true;
+    for (size_t i = 0; i < 4; ++i) {
+      for (u32 shown_at = window.reverse[unit_index * 4 + i].load(std::memory_order_relaxed), following = 0;
+           shown_at != 0; shown_at = following) {
+        Ps5WindowPage* const record = window.Find(shown_at - 1);
+        if (record == nullptr) {
+            break;
+        }
+        following = record->next.load(std::memory_order_relaxed);
+        if (record->shown.load(std::memory_order_relaxed) != 0) {
+            continue;
+        }
+        // (a page at a time: a unit whose pages differ in protection is several mappings to the kernel)
+        const uintptr_t page = unit + i * PS5_WINDOW_PAGE;
+        u64 info[9]{};
+        int32_t queried = -1;
+        if (own_direct != 0) { // (the unit's memory is known here: no query)
+            info[0] = unit;
+            info[1] = unit + PS5_COMMIT_UNIT;
+            info[2] = static_cast<u64>(own_direct - 1);
+            queried = 0;
+        } else {
+            queried = sceKernelVirtualQuery(reinterpret_cast<void*>(page), 0, info, sizeof(info));
+        }
+        int mapped = -1;
+        if (queried == 0 && page >= info[0] && page + PS5_WINDOW_PAGE <= info[1]) {
+            const ps5_shm direct{static_cast<int64_t>(info[2] + (page - info[0])), PS5_WINDOW_PAGE};
+            void* view = nullptr;
+            mapped = ps5_shm_map(&direct, 0, PS5_WINDOW_PAGE,
+                                 reinterpret_cast<void*>(window.base + (shown_at - 1) * PS5_WINDOW_PAGE),
+                                 Ps5WindowProtection(Ps5WindowGuest(*record), level), PS5_SHM_FIXED, &view);
+        }
+        if (mapped == 0) {
+            record->shown.store(1, std::memory_order_relaxed);
+            window.shows.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            all = false;
+            static std::atomic<u32> reported{};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+                char line[192];
+                std::snprintf(line, sizeof(line),
+                              "PS5 fastmem window: no view of %#lx at %#lx: query %#x [%#lx, %#lx) +%#lx, map %#x\n",
+                              static_cast<unsigned long>(page),
+                              static_cast<unsigned long>(window.base + (shown_at - 1) * PS5_WINDOW_PAGE),
+                              static_cast<unsigned>(queried), static_cast<unsigned long>(info[0]),
+                              static_cast<unsigned long>(info[1]), static_cast<unsigned long>(info[2]),
+                              static_cast<unsigned>(mapped));
+                sceKernelDebugOutText(0, line);
+            }
+        }
+      }
+    }
+    return all;
+}
+
+// Backing a unit of the packed range. On the console a new mapping costs about 2 us and an unmap or a protection
+// change 26-54 us (docs/ps5/kernel-calls.md); the platform library's commit maps a view to fill the unit, unmaps
+// it, maps the unit and sets its protection, 83 us in a fault. Here a stock of zeroed units is kept mapped in a
+// staging range by a helper thread, and a fault maps one of them at its address: one cheap call. A unit that comes
+// back with contents (unpacked, read from the swap store) is filled through its staging view first.
+constexpr size_t PS5_STOCK_SLOTS = 512;
+constexpr s64 PS5_STOCK_BUSY = std::numeric_limits<s64>::min();
+struct Ps5Stock {
+    std::atomic<uintptr_t> staging{};
+    // A slot: 0 empty (the helper fills it), the direct memory + 1 of a zeroed unit mapped at the slot, or busy while
+    // a fault takes it.
+    std::atomic<s64> slots[PS5_STOCK_SLOTS]{};
+    std::atomic<u32> next{};
+    std::atomic<u64> taken{}, missed{}, made{};
+    std::atomic<u64> committed{}; // bytes backed through here
+};
+Ps5Stock g_ps5_stock;
+
+int Ps5AllocateUnit(int64_t& direct) {
+    return sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), PS5_COMMIT_UNIT, PS5_COMMIT_UNIT,
+                                         PS5_KERNEL_DIRECT_TYPE_CPU, &direct);
+}
+
+void Ps5StockHelper() {
+    // Placed with the guest's ranges, far from where the kernel puts mappings of its own choice: a unit given back
+    // while a slot still shows it leaves the slot's address free until the next unit is mapped there, and down
+    // there another thread's mapping took such a place (a crash 27 s into two field runs).
+    void* staging = nullptr;
+    const uintptr_t hint = g_ps5_next_hint.fetch_add(size_t{1} << 30); // (hints stay 1 GiB apart)
+    if (ps5_vrange_reserve(PS5_STOCK_SLOTS * PS5_COMMIT_UNIT, reinterpret_cast<void*>(hint), PS5_COMMIT_UNIT,
+                           &staging) != 0) {
+        return;
+    }
+    g_ps5_stock.staging.store(reinterpret_cast<uintptr_t>(staging), std::memory_order_release);
+    for (;;) {
+        bool filled = false, short_of_memory = false;
+        for (size_t slot = 0; slot < PS5_STOCK_SLOTS && !short_of_memory; ++slot) {
+            if (g_ps5_stock.slots[slot].load(std::memory_order_relaxed) != 0) {
+                continue;
+            }
+            int64_t direct = -1;
+            if (Ps5AllocateUnit(direct) != 0) {
+                short_of_memory = true; // (the pool is empty for the moment: faults take their own way meanwhile)
+                break;
+            }
+            // Over the view of the unit the slot held last, which is the guest's now and is not written from here.
+            void* at = static_cast<u8*>(staging) + slot * PS5_COMMIT_UNIT;
+            if (sceKernelMapDirectMemory(&at, PS5_COMMIT_UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                                         PS5_KERNEL_MAP_FIXED, direct, PS5_WINDOW_PAGE) != 0) {
+                sceKernelReleaseDirectMemory(direct, PS5_COMMIT_UNIT);
+                short_of_memory = true;
+                break;
+            }
+            std::memset(at, 0, PS5_COMMIT_UNIT); // (direct memory comes back with what it held)
+            g_ps5_stock.slots[slot].store(direct + 1, std::memory_order_release);
+            g_ps5_stock.made.fetch_add(1, std::memory_order_relaxed);
+            filled = true;
+        }
+        if (!filled) {
+            usleep(short_of_memory ? 5000 : 300);
+        }
+    }
+}
+
+// A zeroed unit out of the stock: its direct memory, with its slot busy until Ps5StockDone. -1 for none.
+s64 Ps5StockTake(size_t& slot) {
+    if (g_ps5_stock.staging.load(std::memory_order_acquire) == 0) {
+        return -1;
+    }
+    const u32 from = g_ps5_stock.next.fetch_add(1, std::memory_order_relaxed);
+    for (size_t tried = 0; tried < PS5_STOCK_SLOTS; ++tried) {
+        slot = (from + tried) % PS5_STOCK_SLOTS;
+        s64 value = g_ps5_stock.slots[slot].load(std::memory_order_relaxed);
+        if (value > 0 && g_ps5_stock.slots[slot].compare_exchange_strong(value, PS5_STOCK_BUSY,
+                                                                         std::memory_order_acq_rel)) {
+            g_ps5_stock.taken.fetch_add(1, std::memory_order_relaxed);
+            return value - 1;
+        }
+    }
+    g_ps5_stock.missed.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+}
+void Ps5StockDone(size_t slot) {
+    g_ps5_stock.slots[slot].store(0, std::memory_order_release);
+}
+
+// The range that keeps its own units and the unit's index in it, or nullptr.
+Ps5GuestRange* Ps5OwnRange(uintptr_t unit, size_t& index) {
+    for (Ps5GuestRange& range : g_ps5_guest_ranges) {
+        const uintptr_t base = range.base.load(std::memory_order_acquire);
+        if (base != 0 && unit - base < range.size.load(std::memory_order_acquire)) {
+            index = (unit - base) / PS5_COMMIT_UNIT;
+            return range.direct.load(std::memory_order_acquire) != nullptr ? &range : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+// Under the unit's lock: the unit gets memory, zero or holding `contents`, with read and write access.
+int Ps5Back(Ps5GuestRange& range, size_t index, void* unit, const void* contents) {
+    constexpr int kReadWrite = PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE;
+    size_t slot = 0;
+    int64_t direct = Ps5StockTake(slot);
+    const bool stocked = direct >= 0;
+    if (stocked) {
+        if (contents != nullptr) {
+            std::memcpy(reinterpret_cast<void*>(g_ps5_stock.staging.load(std::memory_order_relaxed) +
+                                                slot * PS5_COMMIT_UNIT),
+                        contents, PS5_COMMIT_UNIT);
+        }
+    } else {
+        // None in stock: as the platform library does it, through a view of this unit's own.
+        if (const int result = Ps5AllocateUnit(direct); result != 0) {
+            return result;
+        }
+        void* fill = nullptr;
+        if (const int result = sceKernelMapDirectMemory(&fill, PS5_COMMIT_UNIT, kReadWrite, 0, direct, PS5_WINDOW_PAGE);
+            result != 0) {
+            sceKernelReleaseDirectMemory(direct, PS5_COMMIT_UNIT);
+            return result;
+        }
+        if (contents != nullptr) {
+            std::memcpy(fill, contents, PS5_COMMIT_UNIT);
+        } else {
+            std::memset(fill, 0, PS5_COMMIT_UNIT);
+        }
+        sceKernelMunmap(fill, PS5_COMMIT_UNIT);
+    }
+    void* at = unit;
+    const int result =
+        sceKernelMapDirectMemory(&at, PS5_COMMIT_UNIT, kReadWrite, PS5_KERNEL_MAP_FIXED, direct, PS5_WINDOW_PAGE);
+    if (stocked) {
+        Ps5StockDone(slot);
+    }
+    if (result != 0 || at != unit) {
+        if (result == 0) {
+            sceKernelMunmap(at, PS5_COMMIT_UNIT);
+        }
+        sceKernelReleaseDirectMemory(direct, PS5_COMMIT_UNIT);
+        return result != 0 ? result : PS5_SHM_NO_PLACE;
+    }
+    range.direct.load(std::memory_order_relaxed)[index].store(direct + 1, std::memory_order_release);
+    range.given.load(std::memory_order_relaxed)[index].store(PS5_SHM_READ | PS5_SHM_WRITE, std::memory_order_relaxed);
+    g_ps5_stock.committed.fetch_add(PS5_COMMIT_UNIT, std::memory_order_relaxed);
+    return 0;
+}
+
+// An own unit with no access is parked: its mapping is taken away and its memory kept. Bringing it back is then a
+// map (2 us) where giving a protected unit its access again is a protection change (26 us, and 26 more for each of
+// its views in the window: a warm's fault cost 120 us). Its views go when it is parked and are made again at its
+// next touch through the window. EDEN_PS5_PARK=0: no access by protection, as before.
+constexpr u8 PS5_GIVEN_PARKED = 0xfe;
+bool Ps5ParkWanted() {
+    static const bool wanted = [] {
+        const char* const value = std::getenv("EDEN_PS5_PARK");
+        return !(value != nullptr && value[0] == '0');
+    }();
+    return wanted;
+}
+
+// A unit of the guest's DRAM takes a protection, and its views with it; or is given back, its views first.
+int Ps5UnitProtect(void* unit, int protection) {
+    size_t index = 0;
+    int result;
+    bool parked = false;
+    if (Ps5GuestRange* const range = Ps5OwnRange(reinterpret_cast<uintptr_t>(unit), index)) {
+        constexpr int kReadWrite = PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE;
+        const int wanted = protection & (PS5_SHM_READ | PS5_SHM_WRITE);
+        result = 0;
+        auto& given = range->given.load(std::memory_order_relaxed)[index];
+        auto& direct = range->direct.load(std::memory_order_relaxed)[index];
+        if (direct.load(std::memory_order_acquire) == 0) {
+            result = Ps5Back(*range, index, unit, nullptr);
+        } else if (given.load(std::memory_order_relaxed) == PS5_GIVEN_PARKED && wanted != 0) {
+            void* at = unit;
+            result = sceKernelMapDirectMemory(&at, PS5_COMMIT_UNIT, kReadWrite, PS5_KERNEL_MAP_FIXED,
+                                              direct.load(std::memory_order_relaxed) - 1, PS5_WINDOW_PAGE);
+            if (result == 0) {
+                given.store(PS5_SHM_READ | PS5_SHM_WRITE, std::memory_order_relaxed);
+            }
+        }
+        parked = given.load(std::memory_order_relaxed) == PS5_GIVEN_PARKED;
+        if (result == 0 && !parked && given.load(std::memory_order_relaxed) != wanted) {
+            if (wanted == 0 && Ps5ParkWanted()) {
+                // A reservation over the mapping, in one call: an unmap first would leave the address free for
+                // another thread's mapping to land on for a moment (it did: a crash 27 s into a field run).
+                Ps5WindowHide(unit);
+                void* placed = unit;
+                result = sceKernelReserveVirtualRange(&placed, PS5_COMMIT_UNIT, PS5_KERNEL_MAP_FIXED, PS5_COMMIT_UNIT);
+                if (result == 0) {
+                    given.store(PS5_GIVEN_PARKED, std::memory_order_relaxed);
+                    parked = true;
+                }
+            } else {
+                result = sceKernelMprotect(unit, PS5_COMMIT_UNIT, wanted); // (the same bits as the kernel's)
+                if (result == 0) {
+                    given.store(static_cast<u8>(wanted), std::memory_order_relaxed);
+                }
+            }
+        }
+    } else {
+        result = ps5_vrange_commit(unit, PS5_COMMIT_UNIT, protection);
+    }
+    if (result == 0 && !parked) {
+        Ps5WindowLevel(unit, protection);
+    }
+    return result;
+}
+
+// The packing pass reads a parked unit through a view of its own: 64 of them side by side, taken away in one call.
+// A unit given back meanwhile loses its view first (Ps5ScratchDrop): releasing its memory would unmap the view and
+// leave that address free for another thread's mapping, which the next reset would then replace.
+constexpr size_t PS5_SCRATCH_SLOTS = 64;
+std::mutex g_ps5_scratch_mutex;
+uintptr_t g_ps5_scratch = 0;
+size_t g_ps5_scratch_used = 0;
+uintptr_t g_ps5_scratch_units[PS5_SCRATCH_SLOTS];
+const u8* Ps5ScratchView(Ps5GuestRange& range, size_t index, uintptr_t unit) {
+    std::scoped_lock lock{g_ps5_scratch_mutex};
+    if (g_ps5_scratch == 0) {
+        void* reserved = nullptr;
+        const uintptr_t hint = g_ps5_next_hint.fetch_add(size_t{1} << 30); // (hints stay 1 GiB apart)
+        if (ps5_vrange_reserve(PS5_SCRATCH_SLOTS * PS5_COMMIT_UNIT, reinterpret_cast<void*>(hint), PS5_COMMIT_UNIT,
+                               &reserved) != 0) {
+            return nullptr;
+        }
+        g_ps5_scratch = reinterpret_cast<uintptr_t>(reserved);
+    }
+    if (g_ps5_scratch_used == PS5_SCRATCH_SLOTS) {
+        void* placed = reinterpret_cast<void*>(g_ps5_scratch);
+        if (sceKernelReserveVirtualRange(&placed, PS5_SCRATCH_SLOTS * PS5_COMMIT_UNIT, PS5_KERNEL_MAP_FIXED,
+                                         PS5_COMMIT_UNIT) != 0) {
+            return nullptr;
+        }
+        g_ps5_scratch_used = 0;
+    }
+    const s64 direct = range.direct.load(std::memory_order_relaxed)[index].load(std::memory_order_acquire);
+    if (direct == 0) {
+        return nullptr;
+    }
+    void* at = reinterpret_cast<void*>(g_ps5_scratch + g_ps5_scratch_used * PS5_COMMIT_UNIT);
+    if (sceKernelMapDirectMemory(&at, PS5_COMMIT_UNIT, PS5_KERNEL_PROT_CPU_READ, PS5_KERNEL_MAP_FIXED, direct - 1,
+                                 PS5_WINDOW_PAGE) != 0) {
+        return nullptr;
+    }
+    g_ps5_scratch_units[g_ps5_scratch_used++] = unit;
+    return static_cast<const u8*>(at);
+}
+void Ps5ScratchDrop(uintptr_t unit) {
+    std::scoped_lock lock{g_ps5_scratch_mutex};
+    for (size_t slot = 0; slot < g_ps5_scratch_used; ++slot) {
+        if (g_ps5_scratch_units[slot] == unit) {
+            void* placed = reinterpret_cast<void*>(g_ps5_scratch + slot * PS5_COMMIT_UNIT);
+            sceKernelReserveVirtualRange(&placed, PS5_COMMIT_UNIT, PS5_KERNEL_MAP_FIXED, PS5_COMMIT_UNIT);
+            g_ps5_scratch_units[slot] = 0;
+        }
+    }
+}
+int Ps5UnitGiveBack(void* unit) {
+    Ps5WindowHide(unit);
+    size_t index = 0;
+    if (Ps5GuestRange* const range = Ps5OwnRange(reinterpret_cast<uintptr_t>(unit), index)) {
+        auto& direct = range->direct.load(std::memory_order_relaxed)[index];
+        const s64 held = direct.load(std::memory_order_acquire);
+        if (held == 0) {
+            return 0;
+        }
+        int result = 0;
+        if (range->given.load(std::memory_order_relaxed)[index].load(std::memory_order_relaxed) != PS5_GIVEN_PARKED) {
+            void* placed = unit;
+            result = sceKernelReserveVirtualRange(&placed, PS5_COMMIT_UNIT, PS5_KERNEL_MAP_FIXED, PS5_COMMIT_UNIT);
+            if (result != 0) {
+                return result;
+            }
+        }
+        Ps5ScratchDrop(reinterpret_cast<uintptr_t>(unit));
+        sceKernelReleaseDirectMemory(held - 1, PS5_COMMIT_UNIT);
+        direct.store(0, std::memory_order_release);
+        g_ps5_stock.committed.fetch_sub(PS5_COMMIT_UNIT, std::memory_order_relaxed);
+        return result;
+    }
+    return ps5_vrange_decommit(unit, PS5_COMMIT_UNIT);
+}
+
+// Under the window's map lock: the record's view and its place in its console page's list go.
+void Ps5WindowDrop(Ps5Window& window, Ps5WindowPage& record, uintptr_t page) {
+    const u32 backing = record.backing.load(std::memory_order_relaxed);
+    if (backing == 0) {
+        return;
+    }
+    std::scoped_lock unit_lock{Ps5UnitLock(window.backing_base, (backing - 1) / 4)};
+    record.backing.store(0, std::memory_order_release);
+    if (record.shown.exchange(0, std::memory_order_relaxed) != 0) {
+        ps5_shm_unmap(reinterpret_cast<void*>(window.base + page * PS5_WINDOW_PAGE), PS5_WINDOW_PAGE,
+                      PS5_SHM_KEEP_RESERVED);
+        window.hides.fetch_add(1, std::memory_order_relaxed);
+    }
+    record.guest.store(0, std::memory_order_relaxed);
+    const u32 after = record.next.exchange(0, std::memory_order_relaxed);
+    if (window.reverse[backing - 1].load(std::memory_order_relaxed) == page + 1) {
+        window.reverse[backing - 1].store(after, std::memory_order_relaxed);
+        return;
+    }
+    for (u32 at = window.reverse[backing - 1].load(std::memory_order_relaxed); at != 0;) {
+        Ps5WindowPage* const other = window.Find(at - 1);
+        if (other == nullptr) {
+            break;
+        }
+        const u32 following = other->next.load(std::memory_order_relaxed);
+        if (following == page + 1) {
+            other->next.store(after, std::memory_order_relaxed);
+            break;
+        }
+        at = following;
+    }
+}
+
+// Under the record's unit lock: its view, if there is one, takes what its parts now allow.
+void Ps5WindowReapply(Ps5Window& window, Ps5WindowPage& record, uintptr_t page, u32 backing) {
+    if (record.shown.load(std::memory_order_relaxed) != 0) {
+        sceKernelMprotect(reinterpret_cast<void*>(window.base + page * PS5_WINDOW_PAGE), PS5_WINDOW_PAGE,
+                          Ps5WindowProtection(Ps5WindowGuest(record),
+                                              window.level[backing / 4].load(std::memory_order_relaxed)));
+    }
+}
+
+// A window page shows one console page, so the guest's 4 KiB pages in it must all be in that one page at their own
+// places: a mapping that covers it whole and lines up, or moved pages (Ps5ArenaMapPart keeps one console page per
+// window page, whatever mappings its parts belong to). Anything else leaves it dead until all its pages are unmapped.
+void Ps5WindowMap(Ps5Window& window, uintptr_t address, uintptr_t offset, uintptr_t length, bool read, bool write) {
+    if (address + length > window.size || offset + length > window.backing_size) {
+        window.skipped.fetch_add(length, std::memory_order_relaxed);
+        return;
+    }
+    std::unique_lock lock{window.map_mutex};
+    const bool lines_up = ((address - offset) & (PS5_WINDOW_PAGE - 1)) == 0;
+    const bool moved = offset >= window.arena_begin;
+    const uintptr_t end = address + length;
+    const u8 access = static_cast<u8>((read ? 1u : 0u) | (write ? 2u : 0u));
+    for (uintptr_t page = address / PS5_WINDOW_PAGE; page * PS5_WINDOW_PAGE < end; ++page) {
+        auto& leaf = window.leaves[page / PS5_WINDOW_LEAF];
+        if (leaf.load(std::memory_order_relaxed) == nullptr) {
+            leaf.store(new Ps5WindowPage[PS5_WINDOW_LEAF](), std::memory_order_release);
+        }
+        Ps5WindowPage& record = leaf.load(std::memory_order_relaxed)[page % PS5_WINDOW_LEAF];
+        u8 parts = 0, guest = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            if (const uintptr_t part = page * PS5_WINDOW_PAGE + i * 0x1000; part >= address && part < end) {
+                parts |= static_cast<u8>(1u << i);
+                guest |= static_cast<u8>(access << (2 * i));
+            }
+        }
+        const u32 backing = lines_up ? static_cast<u32>((offset + page * PS5_WINDOW_PAGE - address) / PS5_WINDOW_PAGE) : 0;
+        const bool usable = lines_up && (parts == 0xF || moved);
+        const u8 before = record.parts.load(std::memory_order_relaxed);
+        record.parts.store(before | parts, std::memory_order_relaxed);
+        if (before == 0 && usable) {
+            std::scoped_lock unit_lock{Ps5UnitLock(window.backing_base, backing / 4)};
+            record.dead.store(0, std::memory_order_relaxed);
+            record.guest.store(guest, std::memory_order_relaxed);
+            record.next.store(window.reverse[backing].load(std::memory_order_relaxed), std::memory_order_relaxed);
+            window.reverse[backing].store(static_cast<u32>(page + 1), std::memory_order_relaxed);
+            record.backing.store(backing + 1, std::memory_order_release);
+            window.mirrored.fetch_add(PS5_WINDOW_PAGE, std::memory_order_relaxed);
+        } else if (before != 0 && usable && moved && record.dead.load(std::memory_order_relaxed) == 0 &&
+                   record.backing.load(std::memory_order_relaxed) == backing + 1) {
+            std::scoped_lock unit_lock{Ps5UnitLock(window.backing_base, backing / 4)};
+            // (more of the same moved page: its part takes this mapping's access, whatever an earlier one left)
+            u8 merged = record.guest.load(std::memory_order_relaxed);
+            for (size_t i = 0; i < 4; ++i) {
+                if ((parts >> i & 1) != 0) {
+                    merged = static_cast<u8>((merged & ~(3u << (2 * i))) | (access << (2 * i)));
+                }
+            }
+            record.guest.store(merged, std::memory_order_relaxed);
+            Ps5WindowReapply(window, record, page, backing);
+        } else {
+            // (diagnostics) why: 0 does not line up, 1 an end of a mapping that is not moved, 2 parts that disagree
+            const size_t why = !lines_up ? 0 : (!usable ? 1 : 2);
+            Ps5WindowDrop(window, record, page);
+            record.dead.store(static_cast<u8>(1 + why), std::memory_order_relaxed);
+            window.skipped.fetch_add(PS5_WINDOW_PAGE, std::memory_order_relaxed);
+            window.left_out[why].fetch_add(1, std::memory_order_relaxed);
+            if (static std::atomic<u32> told[3]{}; length >= (16u << 10) && told[why].fetch_add(1) < 12) {
+                char line[192];
+                std::snprintf(line, sizeof(line),
+                              "PS5 fastmem window: left out (%zu) guest %#lx +%#lx at backing %#lx%s, page %#lx had "
+                              "parts %#x\n",
+                              why, static_cast<unsigned long>(address), static_cast<unsigned long>(length),
+                              static_cast<unsigned long>(offset), moved ? " (moved)" : "",
+                              static_cast<unsigned long>(page * PS5_WINDOW_PAGE), before);
+                sceKernelDebugOutText(0, line);
+            }
+        }
+    }
+}
+
+void Ps5WindowUnmap(Ps5Window& window, uintptr_t address, uintptr_t length) {
+    std::unique_lock lock{window.map_mutex};
+    const uintptr_t end = address + length;
+    for (uintptr_t page = address / PS5_WINDOW_PAGE; page * PS5_WINDOW_PAGE < end; ++page) {
+        Ps5WindowPage* const record = window.Find(page);
+        if (record == nullptr) {
+            page = (page / PS5_WINDOW_LEAF + 1) * PS5_WINDOW_LEAF - 1; // (nothing in this leaf)
+            continue;
+        }
+        u8 parts = record->parts.load(std::memory_order_relaxed);
+        if (parts == 0) {
+            continue;
+        }
+        u8 gone = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            if (const uintptr_t part = page * PS5_WINDOW_PAGE + i * 0x1000; part >= address && part < end) {
+                gone |= static_cast<u8>(1u << i);
+            }
+        }
+        parts &= static_cast<u8>(~gone);
+        record->parts.store(parts, std::memory_order_relaxed);
+        const u32 backing = record->backing.load(std::memory_order_relaxed);
+        if (parts == 0) {
+            Ps5WindowDrop(window, *record, page);
+            record->dead.store(0, std::memory_order_relaxed);
+        } else if (backing != 0 && (backing - 1) * PS5_WINDOW_PAGE < window.arena_begin) {
+            // What is left of a mapping that covered the page: its console page holds other memory beside it.
+            Ps5WindowDrop(window, *record, page);
+            record->dead.store(4, std::memory_order_relaxed);
+        } else if (backing != 0) {
+            std::scoped_lock unit_lock{Ps5UnitLock(window.backing_base, (backing - 1) / 4)};
+            u8 guest = record->guest.load(std::memory_order_relaxed);
+            for (size_t i = 0; i < 4; ++i) {
+                if ((gone >> i & 1) != 0) {
+                    guest &= static_cast<u8>(~(3u << (2 * i)));
+                }
+            }
+            record->guest.store(guest, std::memory_order_relaxed);
+            Ps5WindowReapply(window, *record, page, backing - 1);
+        }
+    }
+}
+
+// Pages the GPU caches, or read-traps, leave the window until they are unmapped: their accesses take the tables,
+// where the mark is a table entry. As views they took a protection change each time the caching began or ended,
+// 26-43 us a call whatever its size (docs/ps5/kernel-calls.md), 146,000 calls in a T-44860 field run, on the guest's
+// threads.
+void Ps5WindowExclude(Ps5Window& window, uintptr_t address, uintptr_t length) {
+    std::shared_lock lock{window.map_mutex};
+    const uintptr_t end = address + length;
+    for (uintptr_t page = address / PS5_WINDOW_PAGE; page * PS5_WINDOW_PAGE < end; ++page) {
+        Ps5WindowPage* const record = window.Find(page);
+        if (record == nullptr) {
+            page = (page / PS5_WINDOW_LEAF + 1) * PS5_WINDOW_LEAF - 1;
+            continue;
+        }
+        if (record->backing.load(std::memory_order_relaxed) == 0) {
+            continue; // (out already, or nothing here)
+        }
+        Ps5WindowDrop(window, *record, page);
+        record->dead.store(5, std::memory_order_relaxed);
+        window.excluded.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// The guest's access to its pages in [address, address + length), which a view's is the least of. A unit's views
+// change under its lock, in one call where they are next to each other.
+void Ps5WindowProtect(Ps5Window& window, uintptr_t address, uintptr_t length, bool read, bool write) {
+    std::shared_lock lock{window.map_mutex};
+    window.protects.fetch_add(1, std::memory_order_relaxed);
+    const uintptr_t end = address + length;
+    const u8 access = static_cast<u8>((read ? 1u : 0u) | (write ? 2u : 0u));
+    for (uintptr_t page = address / PS5_WINDOW_PAGE; page * PS5_WINDOW_PAGE < end;) {
+        Ps5WindowPage* const first = window.Find(page);
+        const u32 backing = first != nullptr ? first->backing.load(std::memory_order_relaxed) : 0;
+        if (backing == 0) {
+            ++page;
+            continue;
+        }
+        const size_t unit = (backing - 1) / 4;
+        std::scoped_lock unit_lock{Ps5UnitLock(window.backing_base, unit)};
+        const u8 level = window.level[unit].load(std::memory_order_relaxed);
+        uintptr_t run = 0, run_pages = 0;
+        int run_protection = 0;
+        const auto flush = [&] {
+            if (run_pages != 0) {
+                sceKernelMprotect(reinterpret_cast<void*>(window.base + run * PS5_WINDOW_PAGE),
+                                  run_pages * PS5_WINDOW_PAGE, run_protection);
+                window.protect_calls.fetch_add(1, std::memory_order_relaxed);
+                run_pages = 0;
+            }
+        };
+        // This unit's pages, while they follow one another in the window.
+        for (; page * PS5_WINDOW_PAGE < end; ++page) {
+            Ps5WindowPage* const record = window.Find(page);
+            const u32 at = record != nullptr ? record->backing.load(std::memory_order_relaxed) : 0;
+            if (at == 0 || (at - 1) / 4 != unit) {
+                break;
+            }
+            u8 guest = record->guest.load(std::memory_order_relaxed);
+            const u8 parts = record->parts.load(std::memory_order_relaxed);
+            for (size_t i = 0; i < 4; ++i) {
+                const uintptr_t part = page * PS5_WINDOW_PAGE + i * 0x1000;
+                if (part >= address && part < end && (parts >> i & 1) != 0) {
+                    guest = static_cast<u8>((guest & ~(3u << (2 * i))) | (access << (2 * i)));
+                }
+            }
+            const u8 before = Ps5WindowGuest(*record);
+            if (guest == record->guest.load(std::memory_order_relaxed)) {
+                flush();
+                continue;
+            }
+            record->guest.store(guest, std::memory_order_relaxed);
+            guest = Ps5WindowGuest(*record);
+            if (record->shown.load(std::memory_order_relaxed) == 0 ||
+                Ps5WindowProtection(guest, level) == Ps5WindowProtection(before, level)) {
+                flush();
+                continue;
+            }
+            const int protection = Ps5WindowProtection(guest, level);
+            if (run_pages != 0 && (run + run_pages != page || run_protection != protection)) {
+                flush();
+            }
+            if (run_pages == 0) {
+                run = page;
+                run_protection = protection;
+            }
+            ++run_pages;
+        }
+        flush();
+    }
+}
+
 bool Ps5PutBack(Ps5PackState& pack, size_t index, void* unit, const char* bytes) {
     const u64 begin = Ps5MonotonicNs();
-    const int committed = ps5_vrange_commit_copy(unit, PS5_COMMIT_UNIT, PS5_SHM_READ | PS5_SHM_WRITE, bytes);
+    size_t own_index = 0;
+    Ps5GuestRange* const own = Ps5OwnRange(reinterpret_cast<uintptr_t>(unit), own_index);
+    const int committed =
+        own != nullptr && own->direct.load(std::memory_order_relaxed)[own_index].load(std::memory_order_acquire) == 0
+            ? Ps5Back(*own, own_index, unit, bytes)
+            : ps5_vrange_commit_copy(unit, PS5_COMMIT_UNIT, PS5_SHM_READ | PS5_SHM_WRITE, bytes);
+    if (committed == 0) {
+        Ps5WindowLevel(unit, PS5_SHM_READ | PS5_SHM_WRITE);
+    }
     g_ps5_commit_copy_ns.fetch_add(Ps5MonotonicNs() - begin, std::memory_order_relaxed);
     g_ps5_commit_copies.fetch_add(1, std::memory_order_relaxed);
     if (committed != 0) {
@@ -530,6 +1311,8 @@ std::atomic<u32> g_ps5_commit_failures{0}; // in a row
 std::atomic<u64> g_ps5_fault_ns{}, g_ps5_fault_wait_ns{}, g_ps5_fault_longest_ns{}, g_ps5_faults{};
 // (by what the fault did: a packed unit unpacked, a swapped one read back, a cold one warmed, a new one backed)
 std::atomic<u64> g_ps5_fault_kind_ns[4]{}, g_ps5_fault_kinds[4]{};
+// (new units by Ps5PackState::gone, 3 for a range that is not packed)
+std::atomic<u64> g_ps5_fault_new_why[4]{};
 // (the GPU thread that makes textures: its share, the wait for the lock included, and its longest run of them)
 std::atomic<uintptr_t> g_ps5_fault_thread{};
 std::atomic<u64> g_ps5_fault_thread_ns{}, g_ps5_fault_thread_count{};
@@ -545,6 +1328,7 @@ std::atomic<u64> g_ps5_last_fault_ns{};
 constexpr size_t PS5_FAULT_SITES = static_cast<size_t>(Common::Ps5FaultSite::Count);
 std::atomic<u64> g_ps5_fault_site_count[PS5_FAULT_SITES][4]{}, g_ps5_fault_site_ns[PS5_FAULT_SITES][4]{};
 thread_local u8 t_ps5_fault_site = 0;
+thread_local u64 t_ps5_fault_taken_ns = 0;
 u64 Ps5MonotonicNs() {
     struct timespec now {};
     clock_gettime(CLOCK_MONOTONIC, &now); // (async-signal-safe)
@@ -626,11 +1410,19 @@ void Ps5CommitOnTouch(int signal, siginfo_t* info, void* context) {
             kind = 2;
             pack->cold[index / 64] &= ~(u64{1} << (index % 64));
             Ps5Warmed(*pack, index);
-            result = ps5_vrange_commit(unit, PS5_COMMIT_UNIT, PS5_SHM_READ | PS5_SHM_WRITE);
+            result = Ps5UnitProtect(unit, PS5_SHM_READ | PS5_SHM_WRITE);
         } else {
             const bool exec = owner != nullptr && owner->exec.load(std::memory_order_acquire);
-            result = ps5_vrange_commit(unit, PS5_COMMIT_UNIT,
-                                       PS5_SHM_READ | PS5_SHM_WRITE | (exec ? PS5_SHM_EXEC : 0));
+            result = Ps5UnitProtect(unit, PS5_SHM_READ | PS5_SHM_WRITE | (exec ? PS5_SHM_EXEC : 0));
+            g_ps5_fault_new_why[pack != nullptr ? pack->gone[index] & 3 : 3].fetch_add(1, std::memory_order_relaxed);
+            if (owner != nullptr) {
+                owner->new_units.fetch_add(1, std::memory_order_relaxed);
+                owner->last_address.store(address, std::memory_order_relaxed);
+                owner->last_rip.store(static_cast<const ucontext_t*>(context)->uc_mcontext.mc_rip |
+                                          (static_cast<u64>(static_cast<const ucontext_t*>(context)->uc_mcontext.mc_err & 7)
+                                           << 60),
+                                      std::memory_order_relaxed);
+            }
         }
         if (result == 0) {
             if (auto* bits = owner != nullptr ? owner->committed.load(std::memory_order_acquire) : nullptr) {
@@ -641,6 +1433,7 @@ void Ps5CommitOnTouch(int signal, siginfo_t* info, void* context) {
             g_ps5_commit_failures.store(0, std::memory_order_relaxed);
             const u64 fault_ns = Ps5MonotonicNs() - fault_begin;
             g_ps5_faults.fetch_add(1, std::memory_order_relaxed);
+            t_ps5_fault_taken_ns += fault_ns;
             g_ps5_fault_ns.fetch_add(fault_ns, std::memory_order_relaxed);
             g_ps5_fault_total_ns.fetch_add(fault_ns, std::memory_order_relaxed);
             g_ps5_fault_wait_ns.fetch_add(fault_locked - fault_begin, std::memory_order_relaxed);
@@ -748,6 +1541,161 @@ void Ps5CommitOnTouch(int signal, siginfo_t* info, void* context) {
     Ps5ChainFault(signal, info, context);
 }
 
+
+// A fault in a fastmem window, before the JIT's own handler sees it (its fallback is the page table lookup): a page
+// not shown yet, or whose unit is cold, packed, swapped out or never touched, is brought back as a touch of the
+// unit itself would bring it, and shown. Anything else is the guest's own protection (a page the GPU caches) or
+// memory the window cannot show: left to the JIT.
+bool Ps5WindowFault(int signal, siginfo_t* info, void* context) {
+    const auto address = reinterpret_cast<uintptr_t>(info->si_addr);
+    // Guest memory touched at its own address (a page table access in JIT code among them): the handler below,
+    // before the JIT's looks for a fastmem access where there is none.
+    for (const Ps5GuestRange& range : g_ps5_guest_ranges) {
+        const uintptr_t at = range.base.load(std::memory_order_acquire);
+        if (at != 0 && address - at < range.size.load(std::memory_order_acquire)) {
+            Ps5CommitOnTouch(signal, info, context);
+            return true;
+        }
+    }
+    Ps5Window* window = nullptr;
+    for (const auto& slot : g_ps5_windows) {
+        Ps5Window* const at = slot.load(std::memory_order_acquire);
+        if (at != nullptr && address - at->base < at->size) {
+            window = at;
+        }
+    }
+    if (window == nullptr) {
+        return false;
+    }
+    Ps5WindowPage* const record = window->Find((address - window->base) / PS5_WINDOW_PAGE);
+    const u32 backing = record != nullptr ? record->backing.load(std::memory_order_acquire) : 0;
+    const auto count = [window](size_t outcome) { window->outcome[outcome].fetch_add(1, std::memory_order_relaxed); };
+    if ((window->faults.load(std::memory_order_relaxed) & 0x3fff) == 0x3fff) {
+        char line[448];
+        std::snprintf(line, sizeof(line),
+                      "PS5 fastmem window: faults: %llu views made, %llu units brought back, %llu not mapped here, "
+                      "%llu guest protection (%llu writes), %llu no view, %llu shown already; %llu protects in %llu "
+                      "calls; pages left out: %llu not lined up, %llu ends, %llu disagree, %llu cached; faults "
+                      "there: %llu %llu %llu %llu %llu %llu\n",
+                      static_cast<unsigned long long>(window->outcome[0].load()),
+                      static_cast<unsigned long long>(window->outcome[1].load()),
+                      static_cast<unsigned long long>(window->outcome[2].load()),
+                      static_cast<unsigned long long>(window->outcome[3].load()),
+                      static_cast<unsigned long long>(window->outcome[4].load()),
+                      static_cast<unsigned long long>(window->outcome[5].load()),
+                      static_cast<unsigned long long>(window->outcome[6].load()),
+                      static_cast<unsigned long long>(window->protects.load()),
+                      static_cast<unsigned long long>(window->protect_calls.load()),
+                      static_cast<unsigned long long>(window->left_out[0].load()),
+                      static_cast<unsigned long long>(window->left_out[1].load()),
+                      static_cast<unsigned long long>(window->left_out[2].load()),
+                      static_cast<unsigned long long>(window->excluded.load()),
+                      static_cast<unsigned long long>(window->dead_faults[0].load()),
+                      static_cast<unsigned long long>(window->dead_faults[1].load()),
+                      static_cast<unsigned long long>(window->dead_faults[2].load()),
+                      static_cast<unsigned long long>(window->dead_faults[3].load()),
+                      static_cast<unsigned long long>(window->dead_faults[4].load()),
+                      static_cast<unsigned long long>(window->dead_faults[5].load()));
+        sceKernelDebugOutText(0, line);
+        // Where the faults with no mapping shown were: the eight busiest 64 MiB of the guest's address space.
+        const size_t leaves = window->size / PS5_WINDOW_PAGE / PS5_WINDOW_LEAF;
+        int at = std::snprintf(line, sizeof(line), "PS5 fastmem window: not mapped here, by guest address:");
+        u32 limit = ~u32{0};
+        for (int rank = 0; rank < 8 && at < 220; ++rank) {
+            size_t best = leaves;
+            u32 best_count = 0;
+            for (size_t leaf = 0; leaf < leaves; ++leaf) {
+                const u32 n = window->unmapped[leaf].load(std::memory_order_relaxed);
+                if (n > best_count && n < limit) {
+                    best = leaf;
+                    best_count = n;
+                }
+            }
+            if (best == leaves) {
+                break;
+            }
+            limit = best_count;
+            at += std::snprintf(line + at, sizeof(line) - at, " %#lx:%u",
+                                static_cast<unsigned long>(best * PS5_WINDOW_LEAF * PS5_WINDOW_PAGE), best_count);
+        }
+        std::snprintf(line + at, sizeof(line) - at, "\n");
+        sceKernelDebugOutText(0, line);
+    }
+    window->faults.fetch_add(1, std::memory_order_relaxed);
+    if (backing == 0) {
+        // (diagnostics) by what left the page out: 0 nothing mapped, 1 not lined up, 2 an end, 3 parts disagree, 4
+        // what a partial unmap left
+        window->dead_faults[record != nullptr ? (std::min)(record->dead.load(std::memory_order_relaxed), u8{5}) : 0]
+            .fetch_add(1, std::memory_order_relaxed);
+        count(2);
+        window->unmapped[(address - window->base) / PS5_WINDOW_PAGE / PS5_WINDOW_LEAF].fetch_add(
+            1, std::memory_order_relaxed);
+        return false;
+    }
+    const bool write = (static_cast<const ucontext_t*>(context)->uc_mcontext.mc_err & 2) != 0;
+    const size_t unit_index = (backing - 1) / 4;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        {
+            std::scoped_lock lock{Ps5UnitLock(window->backing_base, unit_index)};
+            if (record->backing.load(std::memory_order_relaxed) != backing) {
+                return true; // (unmapped meanwhile: the access is made again and finds out)
+            }
+            if ((record->parts.load(std::memory_order_relaxed) >> ((address >> 12) & 3) & 1) == 0) {
+                count(2);
+                return false; // (padding at a moved range's end: not the guest's)
+            }
+            const u8 guest = Ps5WindowGuest(*record);
+            if ((guest & (write ? 0xAA : 0x55)) != (write ? 0xAA : 0x55)) {
+                count(3);
+                if (write) {
+                    count(4);
+                }
+                return false; // (the guest's own protection)
+            }
+            if (window->level[unit_index].load(std::memory_order_relaxed) == 3) {
+                if (record->shown.load(std::memory_order_relaxed) != 0) {
+                    // Shown and allowed: another thread got here first. (A fault that keeps coming back here is
+                    // one this cannot explain: the JIT's.)
+                    static std::atomic<uintptr_t> last{};
+                    static std::atomic<u32> repeats{};
+                    if (last.exchange(address, std::memory_order_relaxed) != address) {
+                        repeats.store(0, std::memory_order_relaxed);
+                    }
+                    count(6);
+                    const u32 repeat = repeats.fetch_add(1, std::memory_order_relaxed);
+                    if (static std::atomic<u32> told{}; repeat == 32 && told.fetch_add(1) < 24) { // (diagnostics)
+                        const uintptr_t view = address & ~(PS5_WINDOW_PAGE - 1);
+                        u64 info[9]{};
+                        const int32_t queried = sceKernelVirtualQuery(reinterpret_cast<void*>(view), 0, info, sizeof(info));
+                        char line[224];
+                        std::snprintf(line, sizeof(line),
+                                      "PS5 fastmem window: stuck at guest %#lx (%s, error %#lx): parts %#x guest %#x "
+                                      "dead %u backing %#x; the view: query %#x [%#lx, %#lx) protection %#x\n",
+                                      static_cast<unsigned long>(address - window->base), write ? "write" : "read",
+                                      static_cast<unsigned long>(static_cast<const ucontext_t*>(context)->uc_mcontext.mc_err),
+                                      record->parts.load(), record->guest.load(), record->dead.load(), backing - 1,
+                                      static_cast<unsigned>(queried), static_cast<unsigned long>(info[0]),
+                                      static_cast<unsigned long>(info[1]), static_cast<unsigned>(info[3] & 0xffffffff));
+                        sceKernelDebugOutText(0, line);
+                    }
+                    return repeat < 64;
+                }
+                Ps5WindowShow(*window, unit_index);
+                const bool shown = record->shown.load(std::memory_order_relaxed) != 0;
+                count(shown ? 0 : 5);
+                return shown; // (no view: the JIT's fallback)
+            }
+        }
+        // Not backed, cold, or the pass has it: as a touch of the unit's own address.
+        count(1);
+        siginfo_t touch = *info;
+        touch.si_addr = reinterpret_cast<void*>(window->backing_base + (backing - 1) * PS5_WINDOW_PAGE +
+                                                (address & (PS5_WINDOW_PAGE - 1)));
+        Ps5CommitOnTouch(signal, &touch, context);
+    }
+    return true;
+}
+
 void Ps5InstallCommitOnTouch() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -758,13 +1706,213 @@ void Ps5InstallCommitOnTouch() {
         sigaction(SIGSEGV, &action, &g_ps5_previous_segv);
         sigaction(SIGBUS, &action, &g_ps5_previous_bus);
         sigaction(SIGILL, &action, &g_ps5_previous_ill); // (bring-up diagnostics only)
+        dynarmic_fault_prehook = &Ps5WindowFault; // (the JIT's handler is installed over this one, later)
+        if (Ps5OwnUnitsWanted()) {
+            std::thread{Ps5StockHelper}.detach();
+        }
     });
+}
+
+// EDEN_PS5_FASTMEM=1: a window as large as the guest's address space over a DRAM range, or null.
+void* Ps5WindowCreate(void* backing, size_t backing_size, size_t arena_size, size_t window_size) {
+    if (!Ps5FastmemWanted() || backing == nullptr || window_size < (size_t{1} << 32) || backing_size < PS5_PACK_MIN_RANGE) {
+        return nullptr;
+    }
+    const size_t dram_size = backing_size;
+    backing_size += arena_size;
+    window_size = (std::min<size_t>)(window_size, PS5_WINDOW_BYTES);
+    if (g_ps5_window_place == 0 || g_ps5_window_taken.exchange(true)) {
+        std::fprintf(stderr, "PS5 fastmem window: none for the DRAM at %p (its place is %s)\n", backing,
+                     g_ps5_window_place == 0 ? "not reserved" : "taken");
+        return nullptr;
+    }
+    void* const base = reinterpret_cast<void*>(g_ps5_window_place);
+    auto* const window = new Ps5Window;
+    window->base = reinterpret_cast<uintptr_t>(base);
+    window->size = window_size;
+    window->backing_base = reinterpret_cast<uintptr_t>(backing);
+    window->backing_size = backing_size;
+    window->arena_begin = dram_size;
+    const size_t leaves = window_size / PS5_WINDOW_PAGE / PS5_WINDOW_LEAF;
+    window->leaves = std::make_unique<std::atomic<Ps5WindowPage*>[]>(leaves);
+    window->reverse = std::make_unique<std::atomic<u32>[]>(backing_size / PS5_WINDOW_PAGE);
+    window->level = std::make_unique<std::atomic<u8>[]>(backing_size / PS5_COMMIT_UNIT);
+    window->unmapped = std::make_unique<std::atomic<u32>[]>(leaves);
+    for (auto& slot : g_ps5_windows) {
+        Ps5Window* free = nullptr;
+        if (slot.compare_exchange_strong(free, window, std::memory_order_acq_rel)) {
+            std::fprintf(stderr, "PS5 fastmem window: %zu GiB at %p over the DRAM at %p\n", window_size >> 30, base,
+                         backing);
+            return base;
+        }
+    }
+    g_ps5_window_taken.store(false);
+    delete window;
+    return nullptr;
+}
+
+void Ps5WindowDestroy(void* base) {
+    for (auto& slot : g_ps5_windows) {
+        Ps5Window* const window = slot.load(std::memory_order_acquire);
+        if (window == nullptr || window->base != reinterpret_cast<uintptr_t>(base)) {
+            continue;
+        }
+        Ps5WindowUnmap(*window, 0, window->size);
+        slot.store(nullptr, std::memory_order_release);
+        std::fprintf(stderr,
+                     "PS5 fastmem window: gone; %llu MiB of mappings shown, %llu MiB left out, %llu views made, %llu "
+                     "removed, %llu faults\n",
+                     static_cast<unsigned long long>(window->mirrored.load() >> 20),
+                     static_cast<unsigned long long>(window->skipped.load() >> 20),
+                     static_cast<unsigned long long>(window->shows.load()),
+                     static_cast<unsigned long long>(window->hides.load()),
+                     static_cast<unsigned long long>(window->faults.load()));
+        g_ps5_window_taken.store(false); // (its place stays reserved, for the next DRAM)
+        // (the records stay: a fault handler may still read them)
+        return;
+    }
+}
+
+Ps5Window* Ps5WindowAt(const void* base) {
+    for (const auto& slot : g_ps5_windows) {
+        Ps5Window* const window = slot.load(std::memory_order_acquire);
+        if (window != nullptr && window->base == reinterpret_cast<uintptr_t>(base)) {
+            return window;
+        }
+    }
+    return nullptr;
 }
 } // namespace
 
 namespace Common {
+// The moved ranges' pages: 64 KiB units past the guest's DRAM in the same reservation, so the fault handler and the
+// window treat them as they treat the DRAM's. The packing pass does not look at them.
+namespace {
+std::mutex g_ps5_arena_mutex;
+std::unique_ptr<u64[]> g_ps5_arena_used; // a bit a 16 KiB page
+size_t g_ps5_arena_next = 0;
+// By the guest's address / 16 KiB: the arena page shown there, and how many of its 4 KiB pages are mapped.
+std::unordered_map<u64, std::pair<u32, u32>> g_ps5_arena_pages;
+} // namespace
+
+bool Ps5UnitHoldsData(uintptr_t address) {
+    for (const Ps5GuestRange& range : g_ps5_guest_ranges) {
+        const uintptr_t base = range.base.load(std::memory_order_acquire);
+        if (base == 0 || address - base >= range.size.load(std::memory_order_acquire)) {
+            continue;
+        }
+        const size_t index = (address - base) / PS5_COMMIT_UNIT;
+        const auto* const bits = range.committed.load(std::memory_order_acquire);
+        const Ps5PackState* const pack = range.pack.load(std::memory_order_acquire);
+        return bits == nullptr || (bits[index / 64].load(std::memory_order_relaxed) >> (index % 64) & 1) != 0 ||
+               (pack != nullptr && (pack->packed[index] != 0 || pack->swapped[index] != 0));
+    }
+    return true;
+}
+
+size_t HostMemory::Ps5ArenaMapPart(u64 guest_address) {
+    if (virtual_base == nullptr || Ps5WindowAt(virtual_base) == nullptr) {
+        return 0;
+    }
+    constexpr size_t total = Ps5ArenaBytes / PS5_WINDOW_PAGE;
+    std::scoped_lock lock{g_ps5_arena_mutex};
+    if (!g_ps5_arena_used) {
+        g_ps5_arena_used = std::make_unique<u64[]>((total + 63) / 64);
+    }
+    auto [it, fresh] = g_ps5_arena_pages.try_emplace(guest_address / PS5_WINDOW_PAGE);
+    if (fresh) {
+        size_t page = g_ps5_arena_next;
+        for (size_t tried = 0; tried < total && (g_ps5_arena_used[page / 64] >> (page % 64) & 1) != 0; ++tried) {
+            page = (page + 1) % total;
+        }
+        if ((g_ps5_arena_used[page / 64] >> (page % 64) & 1) != 0) {
+            g_ps5_arena_pages.erase(it);
+            return 0; // (full)
+        }
+        g_ps5_arena_used[page / 64] |= u64{1} << (page % 64);
+        g_ps5_arena_next = (page + 1) % total;
+        it->second = {static_cast<u32>(page), 0};
+    }
+    ++it->second.second;
+    return backing_size + it->second.first * PS5_WINDOW_PAGE + (guest_address & (PS5_WINDOW_PAGE - 1) & ~size_t{0xFFF});
+}
+
+void HostMemory::Ps5ArenaUnmapPart(u64 guest_address) {
+    std::scoped_lock lock{g_ps5_arena_mutex};
+    const auto it = g_ps5_arena_pages.find(guest_address / PS5_WINDOW_PAGE);
+    if (it == g_ps5_arena_pages.end()) {
+        return;
+    }
+    // Every part that is not mapped reads zero: the next mapping here starts from that, and the packing pass
+    // gives back a unit left all zero. (Not given back here: memory a game maps and unmaps all the time would
+    // take a fault a unit each time round.)
+    const size_t page = it->second.first;
+    u8* const part = backing_base + backing_size + page * PS5_WINDOW_PAGE + (guest_address & 0x3000);
+    if (Ps5UnitHoldsData(reinterpret_cast<uintptr_t>(part))) {
+        std::memset(part, 0, 0x1000);
+    }
+    if (--it->second.second == 0) {
+        g_ps5_arena_pages.erase(it);
+        g_ps5_arena_used[page / 64] &= ~(u64{1} << (page % 64));
+        g_ps5_arena_next = (std::min)(g_ps5_arena_next, page);
+    }
+}
+
+void HostMemory::Ps5WindowExcludeRange(size_t virtual_offset, size_t length) {
+    if (Ps5Window* const window = virtual_base ? Ps5WindowAt(virtual_base) : nullptr; window && length != 0) {
+        Ps5WindowExclude(*window, virtual_offset, length);
+    }
+}
+
+void HostMemory::Ps5GiveBack(size_t offset, size_t length) {
+    const size_t begin = (offset + PS5_COMMIT_UNIT - 1) & ~(PS5_COMMIT_UNIT - 1);
+    for (size_t at = begin; at + PS5_COMMIT_UNIT <= offset + length; at += PS5_COMMIT_UNIT) {
+        if (const auto unit = reinterpret_cast<uintptr_t>(backing_base) + at; Ps5UnitHoldsData(unit)) {
+            Ps5DecommitUnit(unit);
+        }
+    }
+}
+
+void HostMemory::Ps5ArenaCopy(size_t to_offset, size_t from_offset, size_t length) {
+    // A piece at a time that lies in one 64 KiB unit on both sides. A source unit that holds nothing is zero: its
+    // bytes are not read (that would back it), and the destination is zeroed where it holds something (a moved
+    // page shared with a neighbour keeps what an earlier mapping of this part left).
+    for (size_t done = 0; done < length;) {
+        const uintptr_t from = reinterpret_cast<uintptr_t>(backing_base) + from_offset + done;
+        const uintptr_t to = reinterpret_cast<uintptr_t>(backing_base) + to_offset + done;
+        const size_t step = (std::min)({length - done, PS5_COMMIT_UNIT - (from & (PS5_COMMIT_UNIT - 1)),
+                                        PS5_COMMIT_UNIT - (to & (PS5_COMMIT_UNIT - 1))});
+        if (Ps5UnitHoldsData(from)) {
+            std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(from), step);
+        } else if (Ps5UnitHoldsData(to)) {
+            std::memset(reinterpret_cast<void*>(to), 0, step);
+        }
+        done += step;
+    }
+}
+
 void* Ps5ReserveBackedOnTouch(size_t size) {
     constexpr uintptr_t step = 1ull << 30;
+    static std::once_flag window_once;
+    std::call_once(window_once, [] {
+        if (!Ps5FastmemWanted()) {
+            return;
+        }
+        // The window's place: above the touch-backed ranges (from 0x80_0000_0000: a page entry holds host minus guest
+        // address, and 0 reads as no pointer) and inside where direct memory maps (to about 0x100_0000_0000). Not
+        // lower: the Vulkan driver keeps its device memory in 256 GiB from 0x40_0000_0000, a reservation at a hint
+        // replaces what was reserved there, and a window at 0x24_0000_0000 took the driver's buffers' places (a GPU
+        // fault in one race, "no memory for a staging buffer" in two).
+        for (uintptr_t at = 0xa0'0000'0000; at + PS5_WINDOW_BYTES <= 0x100'0000'0000 && g_ps5_window_place == 0;
+             at += 0x4'0000'0000) {
+            if (ps5_vrange_reserve_at(reinterpret_cast<void*>(at), PS5_WINDOW_BYTES) == 0) {
+                g_ps5_window_place = at;
+            }
+        }
+        std::fprintf(stderr, "PS5 fastmem window: its place is %#lx, touch-backed ranges from %#lx\n",
+                     static_cast<unsigned long>(g_ps5_window_place),
+                     static_cast<unsigned long>(g_ps5_next_hint.load()));
+    });
     void* reserved = nullptr;
     int result = -1;
     uintptr_t hint = 0;
@@ -852,8 +2000,23 @@ void Ps5ReleaseBackedOnTouch(void* base, size_t size) {
             }
         }
     }
+    std::atomic<s64>* own_units = nullptr;
+    for (Ps5GuestRange& range : g_ps5_guest_ranges) {
+        if (range.base.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(base)) {
+            own_units = range.direct.exchange(nullptr, std::memory_order_acq_rel);
+        }
+    }
     Ps5RemoveRange(reinterpret_cast<uintptr_t>(base));
     ps5_vrange_release(base, size);
+    if (own_units != nullptr) { // (kept by the range itself: their memory goes with it)
+        for (size_t index = 0; index < size / PS5_COMMIT_UNIT; ++index) {
+            if (const s64 held = own_units[index].load(std::memory_order_relaxed); held != 0) {
+                sceKernelReleaseDirectMemory(held - 1, PS5_COMMIT_UNIT);
+                g_ps5_stock.committed.fetch_sub(PS5_COMMIT_UNIT, std::memory_order_relaxed);
+            }
+        }
+        delete[] own_units;
+    }
     if (code) {
         return; // (not a place for guest memory to come back to)
     }
@@ -870,7 +2033,7 @@ bool Ps5DecommitUnit(uintptr_t unit) {
         }
         const size_t index = (unit - base) / PS5_COMMIT_UNIT;
         std::scoped_lock lock{Ps5UnitLock(base, index)};
-        if (ps5_vrange_decommit(reinterpret_cast<void*>(unit), PS5_COMMIT_UNIT) != 0) {
+        if (Ps5UnitGiveBack(reinterpret_cast<void*>(unit)) != 0) {
             return false;
         }
         if (auto* bits = range.committed.load(std::memory_order_acquire)) {
@@ -878,8 +2041,37 @@ bool Ps5DecommitUnit(uintptr_t unit) {
         }
         if (Ps5PackState* const pack = range.pack.load(std::memory_order_acquire)) {
             Ps5DropPacked(*pack, index);
+            pack->gone[index] = 2;
         }
         return true;
+    }
+    return false;
+}
+
+u64 Ps5OwnUnitBytes() {
+    return g_ps5_stock.committed.load(std::memory_order_relaxed);
+}
+
+u64 Ps5TakeFaultNs() {
+    return std::exchange(t_ps5_fault_taken_ns, 0);
+}
+
+// Backed, and neither cold, packed nor swapped out: clearing it in place costs a memset, where giving it back costs
+// the call and then a fault to back it again at its next touch.
+bool Ps5UnitWarm(uintptr_t unit) {
+    for (Ps5GuestRange& range : g_ps5_guest_ranges) {
+        const uintptr_t base = range.base.load(std::memory_order_acquire);
+        if (base == 0 || unit - base >= range.size.load(std::memory_order_acquire)) {
+            continue;
+        }
+        const size_t index = (unit - base) / PS5_COMMIT_UNIT;
+        const auto* const bits = range.committed.load(std::memory_order_acquire);
+        if (bits == nullptr || (bits[index / 64].load(std::memory_order_relaxed) >> (index % 64) & 1) == 0) {
+            return false;
+        }
+        const Ps5PackState* const pack = range.pack.load(std::memory_order_acquire);
+        return pack == nullptr || ((pack->cold[index / 64] >> (index % 64) & 1) == 0 && pack->packed[index] == 0 &&
+                                   pack->swapped[index] == 0);
     }
     return false;
 }
@@ -912,10 +2104,12 @@ void Ps5PassStepAside() {
 std::pair<size_t, size_t> Ps5TrimZeroUnits(uintptr_t base, size_t size, bool pack_cold) {
     std::atomic<u64>* bits = nullptr;
     Ps5PackState* pack = nullptr;
+    Ps5GuestRange* own = nullptr; // (the range, where its units are its own: Ps5Back)
     for (Ps5GuestRange& range : g_ps5_guest_ranges) {
         if (range.base.load(std::memory_order_acquire) == base) {
             bits = range.committed.load(std::memory_order_acquire);
             pack = range.pack.load(std::memory_order_acquire);
+            own = range.direct.load(std::memory_order_acquire) != nullptr ? &range : nullptr;
         }
     }
     if (bits == nullptr) {
@@ -969,40 +2163,53 @@ std::pair<size_t, size_t> Ps5TrimZeroUnits(uintptr_t base, size_t size, bool pac
                 --pack->wait[index];
                 continue;
             }
-            // Read only while it is looked at: a write meanwhile waits in the fault handler for the lock.
-            if (ps5_vrange_commit(unit, PS5_COMMIT_UNIT, PS5_SHM_READ) != 0) {
+            // Read only while it is looked at: a write meanwhile waits in the fault handler for the lock. An own unit
+            // is parked instead (one call where this and the cooling below were two) and read through a view of
+            // the pass's own.
+            const u8* look = unit;
+            if (own != nullptr && Ps5ParkWanted()) {
+                if (Ps5UnitProtect(unit, 0) != 0) {
+                    continue;
+                }
+                look = Ps5ScratchView(*own, index, reinterpret_cast<uintptr_t>(unit));
+                if (look == nullptr) {
+                    Ps5UnitProtect(unit, PS5_SHM_READ | PS5_SHM_WRITE);
+                    continue;
+                }
+            } else if (Ps5UnitProtect(unit, PS5_SHM_READ) != 0) {
                 continue;
             }
-            const auto* words = reinterpret_cast<const u64*>(unit);
+            const auto* words = reinterpret_cast<const u64*>(look);
             bool zero = true;
             for (size_t i = 0; i < PS5_COMMIT_UNIT / sizeof(u64) && zero; i += 8) {
                 zero = (words[i] | words[i + 1] | words[i + 2] | words[i + 3] | words[i + 4] | words[i + 5] |
                         words[i + 6] | words[i + 7]) == 0;
             }
-            if (zero && ps5_vrange_decommit(unit, PS5_COMMIT_UNIT) == 0) {
+            if (zero && Ps5UnitGiveBack(unit) == 0) {
                 bits[word].fetch_and(~bit, std::memory_order_relaxed);
                 if (pack != nullptr) {
                     pack->cold[word] &= ~bit;
+                    pack->gone[index] = 1;
                 }
                 trimmed += PS5_COMMIT_UNIT;
                 continue;
             }
             if (!cold) {
                 // Cold: no access until the next pass; a touch before then warms it (the fault handler).
-                if (pack_cold && pack != nullptr && ps5_vrange_commit(unit, PS5_COMMIT_UNIT, 0) == 0) {
+                if (pack_cold && pack != nullptr && Ps5UnitProtect(unit, 0) == 0) {
                     pack->cold[word] |= bit;
                 } else {
-                    ps5_vrange_commit(unit, PS5_COMMIT_UNIT, PS5_SHM_READ | PS5_SHM_WRITE);
+                    Ps5UnitProtect(unit, PS5_SHM_READ | PS5_SHM_WRITE);
                 }
                 continue;
             }
             // Untouched for a whole pass: copied out (it reads none again meanwhile), packed without the lock.
             u64 content = 0;
             if (pack_cold) {
-                std::memcpy(copy, unit, PS5_COMMIT_UNIT);
+                std::memcpy(copy, look, PS5_COMMIT_UNIT);
                 content = Ps5Hash(copy);
             }
-            ps5_vrange_commit(unit, PS5_COMMIT_UNIT, 0);
+            Ps5UnitProtect(unit, 0);
             if (!pack_cold) {
                 continue;
             }
@@ -1028,7 +2235,7 @@ std::pair<size_t, size_t> Ps5TrimZeroUnits(uintptr_t base, size_t size, bool pac
             if ((pack->cold[word] & bit) == 0 || (bits[word].load(std::memory_order_relaxed) & bit) == 0) {
                 continue; // (touched, or given back, meanwhile)
             }
-            if (slot != SIZE_MAX && ps5_vrange_decommit(unit, PS5_COMMIT_UNIT) == 0) {
+            if (slot != SIZE_MAX && Ps5UnitGiveBack(unit) == 0) {
                 pack->swapped[index] = static_cast<u32>(slot + 1);
                 pack->hash[index] = content;
                 Ps5HashTableInsert(content, static_cast<u32>(index));
@@ -1042,7 +2249,7 @@ std::pair<size_t, size_t> Ps5TrimZeroUnits(uintptr_t base, size_t size, bool pac
                 continue;
             }
             const size_t first = pages <= PS5_PACK_MAX_PAGES ? Ps5StoreAlloc(pages) : SIZE_MAX;
-            if (first != SIZE_MAX && ps5_vrange_decommit(unit, PS5_COMMIT_UNIT) == 0) {
+            if (first != SIZE_MAX && Ps5UnitGiveBack(unit) == 0) {
                 std::memcpy(reinterpret_cast<void*>(g_ps5_store + first * PS5_STORE_PAGE), packed,
                             static_cast<size_t>(bytes));
                 pack->packed[index] = static_cast<u32>(first + 1);
@@ -1067,7 +2274,7 @@ std::pair<size_t, size_t> Ps5TrimZeroUnits(uintptr_t base, size_t size, bool pac
             Ps5SetUnpackable(*pack, index, pages > PS5_PACK_MAX_PAGES);
             pack->cold[word] &= ~bit;
             Ps5Backoff(*pack, index);
-            ps5_vrange_commit(unit, PS5_COMMIT_UNIT, PS5_SHM_READ | PS5_SHM_WRITE);
+            Ps5UnitProtect(unit, PS5_SHM_READ | PS5_SHM_WRITE);
         }
     }
     return {resident, trimmed};
@@ -2571,13 +3778,13 @@ HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_)
 #if defined(__PROSPERO__)
     void* reserved = nullptr;
     if (!allocation_test_control || !allocation_test_control->fail_fallback) {
-        reserved = Ps5ReserveBackedOnTouch(backing_size);
+        reserved = Ps5ReserveBackedOnTouch(backing_size + (Ps5FastmemWanted() ? Ps5ArenaBytes : 0));
         backing_base = static_cast<u8*>(reserved);
     }
     std::fprintf(stderr, "PS5 guest memory: %zu MiB reserved at %p, backed as it is touched (no fastmem)\n",
                  backing_size >> 20, static_cast<void*>(backing_base));
     fallback_buffer = true;
-    virtual_base = nullptr;
+    virtual_base = static_cast<u8*>(Ps5WindowCreate(backing_base, backing_size, Ps5ArenaBytes, virtual_size));
 #elif defined(__OPENORBIS__) || defined(__managarm__)
     LOG_WARNING(HW_Memory, "Platform doesn't support fastmem");
     if (allocation_test_control) {
@@ -2618,8 +3825,11 @@ HostMemory::~HostMemory() {
         VirtualFree(backing_base, 0, MEM_RELEASE);
     }
 #elif defined(__PROSPERO__)
+    if (virtual_base) {
+        Ps5WindowDestroy(virtual_base);
+    }
     if (fallback_buffer && backing_base) {
-        Ps5ReleaseBackedOnTouch(backing_base, backing_size);
+        Ps5ReleaseBackedOnTouch(backing_base, backing_size + (Ps5FastmemWanted() ? Ps5ArenaBytes : 0));
     }
 #else
     if (fallback_buffer && backing_base) {
@@ -2660,6 +3870,12 @@ std::atomic<u64> g_mapped_bytes{};
 } // namespace
 
 void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms, bool separate_heap) {
+#if defined(__PROSPERO__)
+    if (Ps5Window* const window = virtual_base ? Ps5WindowAt(virtual_base) : nullptr; window && length != 0) {
+        Ps5WindowMap(*window, virtual_offset, host_offset, length, True(perms & MemoryPermission::Read),
+                     True(perms & MemoryPermission::Write));
+    }
+#endif
 #if !(defined(__OPENORBIS__) || defined(__managarm__) || defined(__PROSPERO__))
 #ifdef HAS_NCE
     if (!NormalizeVirtualOffset(virtual_offset, length)) {
@@ -2680,6 +3896,11 @@ void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, M
 }
 
 void HostMemory::Unmap(size_t virtual_offset, size_t length, bool separate_heap) {
+#if defined(__PROSPERO__)
+    if (Ps5Window* const window = virtual_base ? Ps5WindowAt(virtual_base) : nullptr; window && length != 0) {
+        Ps5WindowUnmap(*window, virtual_offset, length);
+    }
+#endif
 #if !(defined(__OPENORBIS__) || defined(__managarm__) || defined(__PROSPERO__))
 #ifdef HAS_NCE
     if (!NormalizeVirtualOffset(virtual_offset, length)) {
@@ -2698,6 +3919,12 @@ void HostMemory::Unmap(size_t virtual_offset, size_t length, bool separate_heap)
 }
 
 void HostMemory::Protect(size_t virtual_offset, size_t length, MemoryPermission perm) {
+#if defined(__PROSPERO__)
+    if (Ps5Window* const window = virtual_base ? Ps5WindowAt(virtual_base) : nullptr; window && length != 0) {
+        Ps5WindowProtect(*window, virtual_offset, length, True(perm & MemoryPermission::Read),
+                         True(perm & MemoryPermission::Write));
+    }
+#endif
 #if !(defined(__OPENORBIS__) || defined(__managarm__) || defined(__PROSPERO__))
 #ifdef HAS_NCE
     if (!NormalizeVirtualOffset(virtual_offset, length)) {
@@ -2909,7 +4136,9 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     }
     g_ps5_pass_times = {};
     const u64 pass_begin = Ps5NowUs();
-    const auto result = Ps5TrimZeroUnits(reinterpret_cast<uintptr_t>(backing_base), backing_size, MemoryShort());
+    // (with the moved ranges' pages past the DRAM, where there is a window)
+    const auto result = Ps5TrimZeroUnits(reinterpret_cast<uintptr_t>(backing_base),
+                                         backing_size + (virtual_base != nullptr ? Ps5ArenaBytes : 0), MemoryShort());
     const Ps5PassTimes times = g_ps5_pass_times;
     { // What the JITs' code caches hold of their reservations.
         u64 units = 0, reserved = 0;
@@ -2951,12 +4180,16 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
              count(g_ps5_pack.failures), count(g_ps5_pack.swapped) * PS5_COMMIT_UNIT >> 20,
              count(g_ps5_pack.swap_writes) * PS5_COMMIT_UNIT >> 20, count(g_ps5_pack.swap_found) * PS5_COMMIT_UNIT >> 20,
              count(g_ps5_pack.swap_reads) * PS5_COMMIT_UNIT >> 20, count(g_ps5_pack.unpackable) * PS5_COMMIT_UNIT >> 20,
-             stats.committed_bytes >> 20, largest >> 20);
+             (stats.committed_bytes + g_ps5_stock.committed.load(std::memory_order_relaxed)) >> 20, largest >> 20);
+    LOG_INFO(HW_Memory, "PS5 unit stock: {} units made so far, {} taken by faults, {} faults found none",
+             g_ps5_stock.made.load(std::memory_order_relaxed), g_ps5_stock.taken.load(std::memory_order_relaxed),
+             g_ps5_stock.missed.load(std::memory_order_relaxed));
     LOG_INFO(HW_Memory,
              "PS5 guest memory faults since the last line: {} in {} ms ({} ms of it waiting for the lock), the "
              "longest {} us; with the lock: {} unpacked in {} ms, {} read back in {} ms, {} warmed in {} ms, {} new "
              "in {} ms; the GPU back thread's: {} in {} ms ({} unpacked {} ms, {} read back {} ms, {} warmed {} ms, {} "
-             "new {} ms); ranges brought back ahead of a read: {} ({} units) of {} asked",
+             "new {} ms); ranges brought back ahead of a read: {} ({} units) of {} asked; new units: {} never backed, "
+             "{} given back zero by a pass, {} cleared for the guest, {} outside the packed range",
              g_ps5_faults.exchange(0), g_ps5_fault_ns.exchange(0) / 1'000'000,
              g_ps5_fault_wait_ns.exchange(0) / 1'000'000, g_ps5_fault_longest_ns.exchange(0) / 1000,
              g_ps5_fault_kinds[0].exchange(0), g_ps5_fault_kind_ns[0].exchange(0) / 1'000'000,
@@ -2968,7 +4201,20 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
              g_ps5_fault_thread_kinds[1].exchange(0), g_ps5_fault_thread_kind_ns[1].exchange(0) / 1'000'000,
              g_ps5_fault_thread_kinds[2].exchange(0), g_ps5_fault_thread_kind_ns[2].exchange(0) / 1'000'000,
              g_ps5_fault_thread_kinds[3].exchange(0), g_ps5_fault_thread_kind_ns[3].exchange(0) / 1'000'000,
-             g_ps5_warm_calls.exchange(0), g_ps5_warm_brought.exchange(0), g_ps5_warm_asked.exchange(0));
+             g_ps5_warm_calls.exchange(0), g_ps5_warm_brought.exchange(0), g_ps5_warm_asked.exchange(0),
+             g_ps5_fault_new_why[0].exchange(0), g_ps5_fault_new_why[1].exchange(0),
+             g_ps5_fault_new_why[2].exchange(0), g_ps5_fault_new_why[3].exchange(0));
+    for (Ps5GuestRange& range : g_ps5_guest_ranges) {
+        if (const u64 units = range.new_units.exchange(0, std::memory_order_relaxed); units >= 2000) {
+            const u64 rip = range.last_rip.load(std::memory_order_relaxed);
+            LOG_INFO(HW_Memory,
+                     "PS5 guest memory: {} new units in the range at {:#x} (+{} MiB{}{}); the last fault at {:#x}, "
+                     "code at {:#x}, error bits {}",
+                     units, range.base.load(), range.size.load() >> 20, range.exec.load() ? ", code" : "",
+                     range.pack.load() != nullptr ? ", packed" : "", range.last_address.load(),
+                     rip & ((u64{1} << 60) - 1), rip >> 60);
+        }
+    }
     return result;
 #else
     return {0, 0};
@@ -3008,7 +4254,13 @@ void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 f
             cleared = whole && punch && impl && impl->PunchHole(granule_begin, granule_end - granule_begin);
 #elif defined(__PROSPERO__)
             // (a granule is one 64 KiB unit of the touch-backed range: given back, it reads zero when next touched)
-            cleared = whole && Ps5DecommitUnit(reinterpret_cast<uintptr_t>(backing_base + granule_begin));
+            // (EDEN_PS5_CLEAR_GIVE_BACK=1, an experiment's control: every unit is given back, as before)
+            static const bool give_back = [] {
+                const char* const value = std::getenv("EDEN_PS5_CLEAR_GIVE_BACK");
+                return value != nullptr && value[0] == '1';
+            }();
+            const auto unit = reinterpret_cast<uintptr_t>(backing_base + granule_begin);
+            cleared = whole && (give_back || !Ps5UnitWarm(unit)) && Ps5DecommitUnit(unit);
 #endif
             if (!cleared) {
                 std::memset(backing_base + offset, 0, clear_end - offset);

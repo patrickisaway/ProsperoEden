@@ -3303,6 +3303,8 @@ public:
     static bool IsFastDrawVertexFormat(u32 method);
     /// Counter resets and the render enable mode: query state every draw applies itself.
     static bool IsFastDrawQueryMethod(u32 method);
+    /// Registers only a report or a macro memory read takes as operands.
+    static bool IsFastDrawReportOperand(u32 method);
     void NoteFastDrawConstantData(GPUVAddr begin, GPUVAddr end);
     /// Writes constant buffer data at `offset` (`bytes` within the buffer) through the buffer
     /// CB_ADDRESS and CB_SIZE select, translated once per selection and memory map. False, having

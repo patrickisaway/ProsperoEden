@@ -50,6 +50,8 @@ stub libSceAgcDriver vendor/ps5/sdk/stubs/agc_driver_canary_link_stub.c
 
 source "$vulkan/tools/radv-link.sh"
 radv_link_recipe "$vulkan" "$sdk" "$archive" || exit 2
+# (an instrumented build, build.sh: its objects name the profile runtime, found here)
+[[ -n ${PS5_PGO_RUNTIME:-} ]] && radv_link_flags+=(-L "$(dirname "$PS5_PGO_RUNTIME")")
 if grep -q " T ps5_localeconv$" <<<"$("$sdk/bin/llvm-nm" --defined-only "$sdk/target/lib/libps5platform.a" 2>/dev/null)" &&
         [[ " ${radv_link_flags[*]} " != *" --defsym=localeconv=ps5_localeconv "* ]]; then
     printf '{\n    local:\n        localeconv;\n};\n' > "$work/localeconv-local.map"

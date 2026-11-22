@@ -11,6 +11,7 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
+#include "common/host_memory.h"
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
@@ -414,9 +415,24 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         // cores' host time in T-44860's the forest. Reads check the read trap bit instead, set on the pages the GPU
         // wrote (Core::Memory's read traps); fixed for this JIT's life, as the setting is for a game's.
         if (const char* const traps = std::getenv("EDEN_NX2_READ_TRAPS");
-            !page_table->fastmem_arena && !Settings::ReactiveFlushing() && !(traps && traps[0] == '0')) {
+#ifndef __PROSPERO__ // (the console keeps the bit with its fastmem window too: Core::Memory's TrapReads)
+            !page_table->fastmem_arena &&
+#endif
+            !Settings::ReactiveFlushing() && !(traps && traps[0] == '0')) {
             config.page_table_read_marked_bit = Common::PageTable::PageEntryData::READ_TRAP_BIT;
         }
+#ifdef __PROSPERO__
+        // The two plain tables (Common::PageTable::fast): a lookup is a load and a test. EDEN_PS5_JIT_FAST_TABLE=0
+        // keeps the entries, with their marked bit, mask and sign extension.
+        if (const char* const plain = std::getenv("EDEN_PS5_JIT_FAST_TABLE");
+            page_table->fast_pages != 0 && !(plain && plain[0] == '0')) {
+            config.page_table = reinterpret_cast<void**>(const_cast<u64*>(page_table->fast.data()));
+            config.page_table_pointer_mask = 0;
+            config.page_table_marked_bit = std::nullopt;
+            config.page_table_read_marked_bit = std::nullopt;
+            config.page_table_write_displacement = static_cast<std::uint32_t>(page_table->fast_pages * sizeof(u64));
+        }
+#endif
         config.silently_mirror_page_table = false;
         config.absolute_offset_page_table = true;
         config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
@@ -426,6 +442,9 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
             std::optional<uintptr_t>{reinterpret_cast<uintptr_t>(page_table->fastmem_arena)} :
             std::nullopt;
         config.fastmem_address_space_bits = std::uint32_t(address_space_bits);
+#ifdef __PROSPERO__
+        config.fastmem_address_space_bits = (std::min)(config.fastmem_address_space_bits, Common::Ps5WindowBits);
+#endif
         config.silently_mirror_fastmem = false;
 
         config.fastmem_exclusive_access = config.fastmem_pointer != std::nullopt;
@@ -436,6 +455,9 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
             // Systems like FreeBSD allocate memory really low by default, and since we pack our page table entries,
             // we have to manually sign extend when our actual pointer is negative.
             config.page_table_sign_extension = std::uint8_t(Common::PageTable::SIGN_BIT);
+        }
+        if (config.page_table_write_displacement != 0) {
+            config.page_table_sign_extension = std::nullopt; // (the plain tables hold whole words)
         }
     }
 
@@ -587,6 +609,12 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     // Without fastmem the exclusives took the global monitor's lock and the callbacks: a third of the guest cores'
     // host time in T-44860's the forest (a job system's locks and counters). Through the page table instead.
     config.page_table_exclusive_access = !config.fastmem_pointer && Settings::values.cpuopt_fastmem_exclusives;
+#ifdef __PROSPERO__
+    // With the console's window an exclusive whose memory the window does not show falls back from fastmem, and
+    // then takes the page table as well (the inline emitters try fastmem first): the callbacks cost the race 12%
+    // of its game code.
+    config.page_table_exclusive_access = Settings::values.cpuopt_fastmem_exclusives.GetValue();
+#endif
     if ((Kernel::Nx2ThreadStats::g_enabled || VideoCommon::StutterTrace::Enabled()) &&
         m_core_index < g_jit_counters.size()) {
         config.counters = &g_jit_counters[m_core_index];

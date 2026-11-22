@@ -8,6 +8,7 @@
 #include "core/core.h"
 #ifdef HAS_NCE
 #include "core/device_memory.h"
+#include "core/memory.h"
 #endif
 #include "core/hle/kernel/k_address_space_info.h"
 #include "core/hle/kernel/k_page_table_base.h"
@@ -689,7 +690,9 @@ bool KPageTableBase::ContinueTraversal(const Common::PageTable &impl, TraversalE
         // Validate that the entry is mapped.
         if (auto const paddr = impl.entries[page].Pointer(true); paddr != 0) {
             // Populate the results and return true
-            out_entry->phys_addr = GetInteger(m_system.DeviceMemory().GetPhysicalAddr(paddr + context->next_offset));
+            // (the guest's own page, where a host keeps its bytes elsewhere: Core::Memory::ExclusiveMapping)
+            out_entry->phys_addr = m_memory->OwnPhysical(
+                context->next_offset, GetInteger(m_system.DeviceMemory().GetPhysicalAddr(paddr + context->next_offset)));
             context->next_page += 1;
             context->next_offset += PageSize;
             return true;
@@ -1071,6 +1074,10 @@ Result KPageTableBase::MapMemory(KProcessAddress dst_address, KProcessAddress sr
     // Lock the table.
     KScopedLightLock lk(m_general_lock);
 
+    // (The source is out of reach while the alias lives: where a host moved its bytes, they come back first, so
+    // that the alias is made from the pages themselves.)
+    m_memory->KeepInPlace(Common::ProcessAddress{GetInteger(src_address)}, size);
+
     // Validate that the source address's state is valid.
     KMemoryState src_state;
     size_t num_src_allocator_blocks;
@@ -1133,9 +1140,14 @@ Result KPageTableBase::MapMemory(KProcessAddress dst_address, KProcessAddress sr
                                    unprotect_properties, OperationType::ChangePermissions, true));
         };
 
-        // Map the alias pages.
+        // Map the alias pages. (The source is locked meanwhile: the host may keep the bytes where it likes.)
         const KPageProperties dst_map_properties = {KMemoryPermission::UserReadWrite, false, false,
                                                     DisableMergeAttribute::DisableHead};
+        // (A stack, or any memory a game maps this way: T-44860 keeps blocks of 2-64 MiB so.)
+        Core::Memory::t_exclusive_mapping = true;
+        SCOPE_EXIT {
+            Core::Memory::t_exclusive_mapping = false;
+        };
         R_TRY(this->MapPageGroupImpl(updater.GetPageList(), dst_address, pg, dst_map_properties,
                                      false));
 

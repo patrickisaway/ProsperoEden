@@ -33,3 +33,7 @@ start at 0x80_0000_0000, past the 39-bit guest space.
 
 Open: one run of four after that fix crashed at boot on a null read (`Unmapped read 0x10 at pc 0x80ef4eb8`), with no
 mapping assert. Not seen before the merge; not reproduced in the next two runs.
+Seen again on 2026-11-22 in three race boots of about forty-five (`Unmapped read 0x10 at pc 0x80e17eb8` 31-36 s
+in, then a jump to address 0): the same instruction, 0xdd000 lower since the executable's load address is rounded to
+16 KiB. The title runs on, on its title screen at 60 frames a second or without presenting, and the scripts report
+such a run as finished: a race that averages 16.7 ms, or has no frame times after 41 s, is this.

@@ -22,6 +22,8 @@ frames under 90-95 ms, 20-27 frames over 100 ms in 100 s, 1.5-2 GB of the 13.5 G
 | BC7 texture store, keyed by the guest bytes' hash, in place of ASTC decoded to RGBA | Quality of BC7 at a quarter of the memory |
 | Driver: budget and available memory count the whole shared pool, in 2 MiB pieces | The texture cache plans from real numbers |
 | Driver: the heap's usage counted once, not twice (PS5_Mesa 75238ae) | Texture churn 2,000-2,900 to 660-1,700 images per 600 frames |
+| A stock of zeroed units mapped by a helper thread ([kernel-calls.md](kernel-calls.md)) | A new unit's fault 82-97 us to 18-43; an unpack's 186-208 to about 122 |
+| Cold units parked: a reservation over the mapping, the memory kept | A warm's fault 116-136 us to 11-20; fault time in a race 5.0 s to 2.2-2.5 s per 90 s; a pass a third as long |
 
 Together these took the forest from an out-of-memory crash to running, and the field to 1.5-2 GB free.
 
@@ -33,6 +35,8 @@ Together these took the forest from an out-of-memory crash to running, and the f
 | Exclusive loads and stores inline through the page table | 15.5 to about 32 fps; boot to the forest 300 s to 80 s |
 | Read traps on a bit of the page entry; reactive flushing off | Correct inline reads of GPU-cached pages |
 | Code cache 128 to 320 MiB a core | Moving in the field 16.6 to 21.9 fps, frames over 100 ms 327 to 106 |
+| Plain page tables for the JIT ([critical-path.md](critical-path.md)) | Race 39 to about 36 ms |
+| The fastmem window: stacks, the executable and fresh allocations at their guest addresses; pages the GPU caches left out of it | Race to 28-29 ms, field 38 to 26-31; game code on the race's path 26.7 to 13.2 ms |
 
 ### GPU thread and textures
 
@@ -41,6 +45,7 @@ Together these took the forest from an out-of-memory crash to running, and the f
 | Lichii build 341 merged (async shaders, bounded pipeline waits, fast-draw fix) | 23.5 to about 25 fps, 99% 106-115 to 97-99 ms |
 | Store key hashed before the opaque-block scan | New images scanned at 750 MiB/s, not 260 |
 | Store files read with the system's own call in 8 MiB pieces | 92 MiB/s to 1.2 GB/s |
+| Our own memcmp for the whole executable ([gpu-thread.md](gpu-thread.md)) | The system's is 5-6 times slower; race 28.2 to about 27.4 ms |
 
 ### Hitches
 
@@ -64,7 +69,8 @@ Each with its reason in [dead-ends.md](dead-ends.md) or the topic file.
 | Lever | Why |
 |---|---|
 | Link-time optimisation | The game breaks at boot |
-| Low GPU accuracy; drain-free equal acquires; immediate fences | The front thread's waits are not the limit |
+| Low GPU accuracy; drain-free equal acquires; immediate fences | The front thread's waits are not the limit. Low accuracy again on 2026-11-22, with the back thread the limit: 1.3 ms, and it changes queries and fence timing |
+| Draw templates (Lichii #1447); a floor on the time between packing passes | [dead-ends.md](dead-ends.md), [kernel-calls.md](kernel-calls.md) |
 | Lower resolution | The host GPU is not the limit; resolution stays |
 | Driver's unified heap | Vulkan fails to start |
 | Store files read in four parts | Storage gives 1.2 GB/s in total |
@@ -86,17 +92,20 @@ Each with its reason in [dead-ends.md](dead-ends.md) or the topic file.
 | Leave alone what the GPU reads again (texture and mesh source ranges) | Fewer faults at the source, at a cost in free memory | Needs measuring |
 | A longer test than four minutes, with a character that does not die | Shows whether faults fade once boot-time packing has come back | None |
 
-### Average frame (38 ms, 33 needed; no lead yet)
+### Average frame (2026-11-22: race 27.4 ms uncapped, its slow frames 33-36; the GPU back thread is the limit in both games)
 
 | Lever | Expected | Risk |
 |---|---|---|
+| The back thread's thin costs ([gpu-thread.md](gpu-thread.md)): uniform data copies 3%, notifies of other threads 2.8%, emulated thread-locals 1.9%, clock reads about 1.5%, allocations 1.3% | Up to 8% of the thread, 1-1.5 ms a frame | Low |
+| Acquires that pass without a drain at High accuracy | At most the 1.3 ms Low accuracy gave | Medium |
+| Part of a draw's preparation on the Vulkan worker (idle 73%) | The largest, several ms | High: draw ordering |
 | Fast-draw breakers left: `clear_report_value`, vertex stream stride, 0x556 | A few percent of the back thread | Correctness of queries |
 | Constant buffer words sent to the back as one block (Fritchii f29181613a; same-value register writes are already dropped by Lichii's `FrontSkipSame`) | A share of 1.36 million constant words a second | Medium |
 | Pipeline lookup without `Refresh` (Fritchii 13a51aeca3 chain) | About 1 us of the 10 us a draw | Medium |
-| The latest Lichii (#2116, #2118: fast draws kept across our named breakers) | Unmeasured | Low |
-| Clock reads and emulated thread-locals on hot paths | About 1-2% each where they are found | Low |
-| JIT quality (register allocation, flags, traces) | The guest's 13-15 ms of each frame | Large work |
-| A critical-chain trace: who waits for whom within one frame | Tells which of the above matters | None |
+| JIT quality (register allocation, flags, traces) | The guest's 13 ms of each frame | Large work |
+
+Native 60 is out of reach by tuning: the game side's chain is about 22 ms a frame and the back thread's work about
+23, against 16.7. 60 on screen is frame generation over a locked 30.
 
 The ranked list of Fritchii v6.1 picks is in [fritchii-v6.1-review.md](fritchii-v6.1-review.md).
 
@@ -105,6 +114,7 @@ The ranked list of Fritchii v6.1 picks is in [fritchii-v6.1-review.md](fritchii-
 | Lever | Expected |
 |---|---|
 | What holds the title's 2.1 GB heap (profile exists, not yet acted on) | Hundreds of MB if something is oversized |
+| One JIT code cache shared by the cores (Lichii #2101, open upstream) | Most of 780 MiB of JIT tables and about 1 GB of code caches; the race's load runs short of memory in three runs of eleven |
 | 2 MiB slab allocation in the SDK | Less fragmentation of what the GPU can take |
 | Upload staging buffers bounded | A few hundred MB at peaks |
 | Telling the game it has less memory (the memory layout setting) | Untested |

@@ -39,6 +39,10 @@
 #    error "Invalid architecture"
 #endif
 
+// Asked first about every fault, where it is set: true when the fault was dealt with and the access is to be made
+// again (the PS5's fastmem window shows a guest page when it is first touched: common/host_memory.cpp).
+extern "C" bool (*dynarmic_fault_prehook)(int, siginfo_t*, void*) = nullptr;
+
 namespace Dynarmic::Backend {
 
 namespace {
@@ -63,6 +67,14 @@ class SigHandler {
     bool supports_fast_mem = true;
 public:
     SigHandler() noexcept {
+        struct sigaction sa{};
+        sa.sa_handler = nullptr;
+        sa.sa_sigaction = &SigHandler::SigAction;
+#if defined(__PROSPERO__)
+        // The console: on the thread's own stack, and a fault inside the handler is taken (the guest memory
+        // handler it asks first reads memory that is itself backed on touch).
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
+#else
         auto const stack_size = std::max<size_t>(SIGSTKSZ, 2 * 1024 * 1024);
         signal_stack_memory = std::make_unique<uint8_t[]>(stack_size);
 
@@ -75,11 +87,8 @@ public:
             supports_fast_mem = false;
             return;
         }
-
-        struct sigaction sa{};
-        sa.sa_handler = nullptr;
-        sa.sa_sigaction = &SigHandler::SigAction;
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+#endif
         sigemptyset(&sa.sa_mask);
         if (sigaction(SIGSEGV, &sa, &old_sa_segv) != 0) {
             fmt::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGSEGV handler\n");
@@ -122,6 +131,9 @@ void SigHandler::RegisterHandler() {
 
 void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
     DEBUG_ASSERT(sig == SIGSEGV || sig == SIGBUS);
+    if (dynarmic_fault_prehook != nullptr && dynarmic_fault_prehook(sig, info, raw_context)) {
+        return;
+    }
     CTX_DECLARE(raw_context);
     {
         std::shared_lock guard(sig_handler->code_block_infos_mutex);

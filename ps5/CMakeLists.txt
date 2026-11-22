@@ -8,7 +8,7 @@ set(LICHII_PS5_RADV_ARCHIVE "" CACHE FILEPATH "RADV's release archive (libvulkan
 # The menu (ps5/menu): ProsperoEden's console plumbing (SDL2, RmlUi, the bitmap fonts, the pad) drawing Lichii's own
 # menu and settings; SDL2, RmlUi and FreeType are pacbrew's builds for the console (ps5/tools/build.sh unpacks them).
 set(LICHII_PS5_PACBREW "${PROJECT_SOURCE_DIR}/.deps/pacbrew/opt/ps5-payload-sdk/target/user/homebrew")
-add_executable(lichii-ps5 src/main.cpp src/heap_profile.cpp src/cpu_sample.cpp src/vma.cpp src/platform.c src/libc_gaps.c
+add_executable(lichii-ps5 src/main.cpp src/fastmem_probe.cpp src/fast_mem.cpp src/heap_profile.cpp src/cpu_sample.cpp src/vma.cpp src/platform.c src/libc_gaps.c
     menu/pad.cpp menu/audio.cpp menu/ps5_config.cpp menu/lichii_menu.cpp menu/frontend.cpp menu/bitmap_font_engine.cpp
     menu/radio_input.c menu/metadata_bridge.cpp menu/sdl_no_keyboard.c "${CMAKE_CURRENT_BINARY_DIR}/setting_names.inc")
 # The names and choices Lichii's desktop settings window shows, taken from its translation table at build time.

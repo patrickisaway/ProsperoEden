@@ -9,11 +9,17 @@ Switches go in `/data/lichii-new/debug-env.txt` as `NAME=value` lines; settings 
 | `EDEN_NX2_STUTTER_TRACE=1` with `EDEN_NX2_STUTTER_MS=60`, `EDEN_NX2_STUTTER_DETAIL_MS=80` | Every actor in each slow frame; see [Stutter trace lines](#stutter-trace-lines). Add `EDEN_NX2_GUEST_THREAD_STATS=1` for the guest line |
 | `EDEN_NX2_TC_LOG=1` | Texture cache: images made and deleted per 600 frames, thresholds, each heap's size, usage and budget, how long a descriptor was in the table before its first draw |
 | `EDEN_NX2_GPU_PROFILE=1` | Time by zone on each GPU thread, methods a second, fast-draw counts |
+| `EDEN_NX2_CHAIN_TRACE=/data/lichii-new/chain.bin` (with the thread stats; `_AT=<seconds>` after the first present, default 150) | The last 8 s of scheduler events, for `tools/nx2/chain_trace.py`: each frame followed back from its present, so what is on the frame's path and what is not ([critical-path.md](critical-path.md)) |
 | `EDEN_NX2_BACK_IDLE_TRACE=1` | How long the GPU back thread had nothing to run, and what the front was doing |
 | `EDEN_PS5_CPU_SAMPLE=<start s>,<seconds>` | A 1 kHz sample of the guest cores and GPU threads to `cpu-samples.bin` (`ps5/tools/cpu-samples.py`) |
 | `EDEN_NX2_FAST_DRAW_VERIFY=1`, `EDEN_NX2_ACQUIRE_VERIFY=1` | Check a fast path against the full one and count mismatches |
 | `EDEN_NX2_TEXTURE_STORE_AHEAD=0` | Turns the texture store's read-ahead off (on by default; see guest-memory-faults.md) |
 | `EDEN_NX2_TEXTURE_STORE_MEMO=0` | Turns the texture store memo off (see guest-memory-faults.md) |
+| `EDEN_PS5_DELAY_BACK_US`, `_FRONT_US`, `_PRESENT_US`, `_SVC_US` | Burn that many microseconds a frame (or a system call): the causal test in [critical-path.md](critical-path.md) |
+| `EDEN_PS5_REPLAY_CAPTURE=1` | A replay writes every frame as a PNG with its hash (slow) instead of timing them ([gpu-replay.md](gpu-replay.md)) |
+| `EDEN_PS5_FASTMEM=0` | Turns the JIT's fastmem window off (it is on; [critical-path.md](critical-path.md)); `EDEN_PS5_FASTMEM_MOVE=0` keeps the window and moves nothing into it. Its fault counts go to klog every 16,384 faults |
+| `EDEN_PS5_OWN_UNITS=0`, `EDEN_PS5_PARK=0` | Guest memory units backed by the platform library as before (no stock, no parking); cold units cooled by protection, not parked ([kernel-calls.md](kernel-calls.md)) |
+| `EDEN_PS5_MAP_ALIGN=1`, `EDEN_PS5_JIT_LOOKUP_PAD=<n>` | How much guest memory lines up on 16 KiB; n more steps on every JIT page table lookup |
 | `EDEN_PS5_PASS_YIELD=1`, `EDEN_PS5_WARM_HELPERS=<n>` | Experiments on the packing pass and the warm helpers (see guest-memory-faults.md) |
 
 Always in the log: `PS5 memory pass` (the packer's time and lock holds), `PS5 memory: guest ...` (packed, swapped,

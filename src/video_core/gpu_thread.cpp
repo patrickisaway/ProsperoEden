@@ -10,6 +10,7 @@
 #include <sys/prctl.h>
 #endif
 
+#include "common/ps5_debug_delay.h"
 #include "common/assert.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/scope_exit.h"
@@ -182,11 +183,20 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 state.queue.PopWait(next, stop_token);
                 BackIdleTrace::SetFrontState(FrontState::Parse);
             }
+            {
+                static const u64 delay = Common::Ps5DelayTicks("EDEN_PS5_DELAY_FRONT_US");
+                static u64 delayed_frame{};
+                if (const u64 frame = Common::g_ps5_delay_frame.load(std::memory_order_relaxed);
+                    delay != 0 && frame != delayed_frame) {
+                    delayed_frame = frame;
+                    Common::Ps5DebugDelay(delay);
+                }
+            }
             if (stop_token.stop_requested()) {
                 break;
             }
             if (VideoCommon::GpuTrace::g_requested.load(std::memory_order_relaxed) ||
-                VideoCommon::GpuTrace::g_file_trigger) {
+                VideoCommon::GpuTrace::FileTrigger()) {
                 const auto* const submit = std::get_if<SubmitListCommand>(&next.data);
                 VideoCommon::GpuTrace::OnCommand(
                     system, scheduler.HasPendingChannels(), submit ? &submit->entries : nullptr,

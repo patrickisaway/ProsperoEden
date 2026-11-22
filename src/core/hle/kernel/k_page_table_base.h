@@ -492,8 +492,10 @@ private:
             return false;
         }
 
-        *out = m_system.DeviceMemory().GetPhysicalAddr(
-            this->GetImpl().entries[GetInteger(virt_addr) >> PageBits].Pointer(true) + GetInteger(virt_addr));
+        *out = m_memory->OwnPhysical(
+            GetInteger(virt_addr),
+            GetInteger(m_system.DeviceMemory().GetPhysicalAddr(
+                this->GetImpl().entries[GetInteger(virt_addr) >> PageBits].Pointer(true) + GetInteger(virt_addr))));
 
         return true;
     }

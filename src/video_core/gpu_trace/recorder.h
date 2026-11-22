@@ -31,7 +31,11 @@ inline std::atomic<bool> g_requested{false};
 /// While a recording runs (from its snapshot): the Note* hooks record.
 inline std::atomic<bool> g_recording{false};
 /// EDEN_NX2_GPU_TRACE=<dir>: a recording starts when <dir>/record.now appears.
-inline const bool g_file_trigger = std::getenv("EDEN_NX2_GPU_TRACE") != nullptr;
+/// (Read at first use: the PS5 title sets its debug-env.txt variables in main.)
+inline bool FileTrigger() {
+    static const bool trigger = std::getenv("EDEN_NX2_GPU_TRACE") != nullptr;
+    return trigger;
+}
 
 struct RecordOptions {
     std::filesystem::path path;

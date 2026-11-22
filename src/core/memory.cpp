@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <span>
@@ -20,6 +22,7 @@
 #include "common/assert.h"
 #include "common/atomic_ops.h"
 #include "common/common_types.h"
+#include "common/cpu_features.h"
 #include "common/heap_tracker.h"
 #include "common/logging.h"
 #include "common/page_table.h"
@@ -63,6 +66,57 @@ static inline bool AddressSpaceContains(const Common::PageTable& table, const Co
 struct Memory::Impl {
     explicit Impl(Core::System& system_) : system{system_} {}
 
+#ifdef __PROSPERO__
+    /// A piece of a moved stack (MapMemoryRegion), by guest address: the guest's own pages and where its bytes are,
+    /// both as backing offsets.
+    struct Ps5Moved {
+        u64 size;
+        u64 physical;
+        u64 moved;
+    };
+    std::map<u64, Ps5Moved> ps5_moved;
+    std::mutex ps5_moved_mutex;
+    std::atomic<u64> ps5_moved_count{};
+    std::atomic<u64> ps5_kept_pieces{}, ps5_moved_exclusive{}, ps5_moved_fresh{}, ps5_not_moved{}; // (diagnostics)
+
+    void Ps5KeepInPlace(u64 begin, u64 size) {
+        if (ps5_moved_count.load(std::memory_order_relaxed) == 0 || current_page_table == nullptr) {
+            return;
+        }
+        auto& buffer = system.DeviceMemory().buffer;
+        std::vector<std::pair<u64, Ps5Moved>> pieces;
+        {
+            std::scoped_lock moved_lock{ps5_moved_mutex};
+            const u64 end = begin + size;
+            auto it = ps5_moved.upper_bound(begin);
+            if (it != ps5_moved.begin() && std::prev(it)->first + std::prev(it)->second.size > begin) {
+                --it;
+            }
+            while (it != ps5_moved.end() && it->first < end) { // (whole pieces: 16 KiB at most each)
+                pieces.emplace_back(it->first, it->second);
+                it = ps5_moved.erase(it);
+                ps5_moved_count.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+        for (const auto& [at, piece] : pieces) {
+            buffer.Ps5ArenaCopy(piece.physical, piece.moved, piece.size);
+            MapPages(*current_page_table, at / LICHII_PAGESIZE, piece.size / LICHII_PAGESIZE,
+                     Common::PhysicalAddress{DramMemoryMap::Base + piece.physical}, Common::PageType::Memory);
+            // The window page it was in shows the moved page no more: its other parts go through the page table.
+            host_buffer->Unmap(at, piece.size, false);
+            host_buffer->Map(at, piece.physical, piece.size, Common::MemoryPermission::ReadWrite, false);
+            for (u64 part = 0; part < piece.size; part += LICHII_PAGESIZE) {
+                buffer.Ps5ArenaUnmapPart(at + part);
+            }
+        }
+        ps5_kept_pieces.fetch_add(pieces.size(), std::memory_order_relaxed);
+        if (!pieces.empty()) {
+            LOG_DEBUG(HW_Memory, "PS5 fastmem: {} moved pieces at {:#x} +{:#x} are back in place",
+                     pieces.size(), begin, size);
+        }
+    }
+#endif
+
     void SetCurrentPageTable(Kernel::KProcess& process,
                              [[maybe_unused]] Kernel::Svc::CreateProcessFlag flags) {
         current_page_table = &process.GetPageTable().GetImpl();
@@ -91,6 +145,7 @@ struct Memory::Impl {
         use_fastmem = use_fastmem &&
                       (!system.DeviceMemory().buffer.IsDirectMapped() || process.UsesNativeExecution());
 #endif
+        current_page_table->fast_reads_under_mark = ReadTrapsEnabled();
         if (use_fastmem) {
             current_page_table->fastmem_arena = system.DeviceMemory().buffer.VirtualBasePointer();
         } else {
@@ -134,8 +189,87 @@ struct Memory::Impl {
             }
         }
 #endif
+#ifdef __PROSPERO__
+        // A stack with the fastmem window: its bytes go to pages that line up with its address on the console's
+        // 16 KiB pages (HostMemory::Ps5ArenaMapPart), a guest page at a time, and come back to the guest's own
+        // pages when it is unmapped (UnmapRegion). Runs within one 16 KiB of guest addresses are next to each other.
+        // (EDEN_PS5_FASTMEM_MOVE=0, an experiment's control: nothing is moved)
+        static const bool move = [] {
+            const char* const value = std::getenv("EDEN_PS5_FASTMEM_MOVE");
+            return !(value != nullptr && value[0] == '0');
+        }();
+        // Fresh pages mapped where the game asks (MapPhysicalMemory: `separate_heap`) are moved the same way, with
+        // nothing to copy and nothing to bring back when they are unmapped; all but a mapping of whole 16 KiB pages
+        // that line up. (A game maps them a few pages at a time, side by side: where only those out of line were
+        // moved, each met a neighbour that was not in the 16 KiB at its end, and two thirds of T-44860's fallbacks
+        // were on such pages.)
+        const bool fresh =
+            separate_heap && !t_exclusive_mapping &&
+            (((GetInteger(base) - (GetInteger(target) - DramMemoryMap::Base)) | GetInteger(base) | size) & 0x3fff) != 0;
+        if (move && (t_exclusive_mapping || fresh) && current_page_table != nullptr &&
+            current_page_table->fastmem_arena != nullptr && &page_table == current_page_table) {
+            auto& buffer = system.DeviceMemory().buffer;
+            const u64 begin = GetInteger(base), physical = GetInteger(target) - DramMemoryMap::Base;
+            bool all_moved = true;
+            for (u64 at = 0; at < size;) {
+                const size_t first = buffer.Ps5ArenaMapPart(begin + at);
+                u64 run = LICHII_PAGESIZE;
+                while (first != 0 && at + run < size && ((begin + at + run) & 0x3fff) != 0) {
+                    if (buffer.Ps5ArenaMapPart(begin + at + run) == 0) {
+                        break;
+                    }
+                    run += LICHII_PAGESIZE;
+                }
+                if (first != 0) {
+                    if (!fresh) {
+                        buffer.Ps5ArenaCopy(first, physical + at, run);
+                    }
+                    std::scoped_lock moved_lock{ps5_moved_mutex};
+                    ps5_moved.insert_or_assign(begin + at, Ps5Moved{run, physical + at, first});
+                    ps5_moved_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                all_moved = all_moved && first != 0;
+                (first == 0 ? ps5_not_moved : (fresh ? ps5_moved_fresh : ps5_moved_exclusive))
+                    .fetch_add(run, std::memory_order_relaxed);
+                if (static std::atomic<u64> calls; (calls.fetch_add(1, std::memory_order_relaxed) & 0x3fff) == 0x3fff) {
+                    LOG_INFO(HW_Memory,
+                             "PS5 fastmem: moved so far {} MiB under exclusive mappings, {} MiB fresh, {} MiB could "
+                             "not be; {} pieces now moved, {} put back in place",
+                             ps5_moved_exclusive.load() >> 20, ps5_moved_fresh.load() >> 20, ps5_not_moved.load() >> 20,
+                             ps5_moved_count.load(), ps5_kept_pieces.load());
+                }
+                const u64 to = first != 0 ? first : physical + at;
+                MapPages(page_table, (begin + at) / LICHII_PAGESIZE, run / LICHII_PAGESIZE,
+                         Common::PhysicalAddress{DramMemoryMap::Base + to}, Common::PageType::Memory);
+                host_buffer->Map(begin + at, to, run, perms, separate_heap);
+                at += run;
+            }
+            if (all_moved) { // (the guest's own pages hold a copy nothing reads until the range is unmapped)
+                buffer.Ps5GiveBack(physical, size);
+            }
+            return;
+        }
+#endif
         MapPages(page_table, base / LICHII_PAGESIZE, size / LICHII_PAGESIZE, target,
                  Common::PageType::Memory);
+#ifdef __PROSPERO__
+        // (diagnostics, docs/ps5/critical-path.md) EDEN_PS5_MAP_ALIGN=1: how much guest memory could be
+        // mirrored at its guest address on the console's 16 KiB pages (a fastmem window).
+        if (static const bool counting = std::getenv("EDEN_PS5_MAP_ALIGN") != nullptr; counting) {
+            static std::atomic<u64> aligned{}, unaligned{}, calls{};
+            const u64 physical = GetInteger(target) - DramMemoryMap::Base;
+            const bool fits = ((GetInteger(base) - physical) & 0x3fff) == 0;
+            (fits ? aligned : unaligned).fetch_add(size, std::memory_order_relaxed);
+            if (size >= (u64{2} << 20)) {
+                LOG_INFO(HW_Memory, "PS5 map: {:#x} +{} KiB at physical {:#x}: {}", GetInteger(base),
+                         size >> 10, physical, fits ? "lines up" : "does not line up");
+            }
+            if ((calls.fetch_add(1, std::memory_order_relaxed) & 255) == 255) {
+                LOG_INFO(HW_Memory, "PS5 maps so far: {} MiB line up on 16 KiB, {} MiB do not",
+                         aligned.load() >> 20, unaligned.load() >> 20);
+            }
+        }
+#endif
 
 #ifdef HAS_HYPERVISOR
         if (hv_vm) {
@@ -163,6 +297,53 @@ struct Memory::Impl {
 #ifdef HAS_HYPERVISOR
         if (hv_vm) {
             hv_vm->Unmap(GetInteger(base), size);
+        }
+#endif
+#ifdef __PROSPERO__
+        // What MapMemoryRegion moved comes back to the guest's own pages, and the moved pages are free again once
+        // the window shows them no more.
+        if (&page_table == current_page_table) {
+            std::vector<std::pair<u64, u64>> released; // (guest address, size)
+            {
+                std::scoped_lock moved_lock{ps5_moved_mutex};
+                const u64 begin = GetInteger(base), end = begin + size;
+                auto it = ps5_moved.upper_bound(begin);
+                if (it != ps5_moved.begin() && std::prev(it)->first + std::prev(it)->second.size > begin) {
+                    --it;
+                }
+                while (it != ps5_moved.end() && it->first < end) {
+                    const u64 at = it->first;
+                    const Ps5Moved piece = it->second;
+                    it = ps5_moved.erase(it);
+                    ps5_moved_count.fetch_sub(1, std::memory_order_relaxed);
+                    const u64 low = (std::max)(at, begin), high = (std::min)(at + piece.size, end);
+                    if (!separate_heap) { // (UnmapPhysicalMemory frees the pages: nothing reads them again)
+                        system.DeviceMemory().buffer.Ps5ArenaCopy(piece.physical + (low - at),
+                                                                  piece.moved + (low - at), high - low);
+                    }
+                    released.emplace_back(low, high - low);
+                    if (at < low) {
+                        ps5_moved.emplace(at, Ps5Moved{low - at, piece.physical, piece.moved});
+                        ps5_moved_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (high < at + piece.size) {
+                        it = std::next(ps5_moved.emplace(high, Ps5Moved{at + piece.size - high,
+                                                                         piece.physical + (high - at),
+                                                                         piece.moved + (high - at)}).first);
+                        ps5_moved_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            MapPages(page_table, base / LICHII_PAGESIZE, size / LICHII_PAGESIZE, 0, Common::PageType::Unmapped);
+            if (current_page_table->fastmem_arena) {
+                host_buffer->Unmap(GetInteger(base), size, separate_heap);
+            }
+            for (const auto& [address, bytes] : released) {
+                for (u64 at = 0; at < bytes; at += LICHII_PAGESIZE) {
+                    system.DeviceMemory().buffer.Ps5ArenaUnmapPart(address + at);
+                }
+            }
+            return;
         }
 #endif
         MapPages(page_table, base / LICHII_PAGESIZE, size / LICHII_PAGESIZE, 0,
@@ -528,7 +709,14 @@ struct Memory::Impl {
         if (current_page_table->fastmem_arena) {
             const auto perm{debug ? Common::MemoryPermission{}
                                   : Common::MemoryPermission::ReadWrite};
+#ifdef __PROSPERO__
+            if (debug) { // (out of the window for good: the page table's mark decides from here on)
+                host_buffer->Ps5WindowExcludeRange(vaddr, size);
+            }
+            static_cast<void>(perm);
+#else
             host_buffer->Protect(vaddr, size, perm);
+#endif
         }
 
         // Iterate over a contiguous CPU address space, marking/unmarking the region.
@@ -574,6 +762,7 @@ struct Memory::Impl {
                     UNREACHABLE();
                 }
             }
+            current_page_table->SyncFast(vaddr >> LICHII_PAGEBITS);
         }
     }
 
@@ -618,7 +807,15 @@ struct Memory::Impl {
             if (!cached) {
                 perm |= Common::MemoryPermission::Write;
             }
+#ifdef __PROSPERO__
+            // A page the GPU caches leaves the console's window for good instead of taking a protection change at
+            // each start and end of the caching (HostMemory::Ps5WindowExcludeRange).
+            if (cached) {
+                host_buffer->Ps5WindowExcludeRange(vaddr, size);
+            }
+#else
             host_buffer->Protect(vaddr, size, perm);
+#endif
             if (cached && perm != Common::MemoryPermission{}) {
                 ProtectArmedPages(vaddr, size);
             }
@@ -680,6 +877,7 @@ struct Memory::Impl {
                     UNREACHABLE();
                 }
             }
+            current_page_table->SyncFast(vaddr >> LICHII_PAGEBITS);
         }
         // (Without fastmem: an armed page cached again takes its read trap again, in its entry.)
         if (cached && !current_page_table->fastmem_arena) {
@@ -708,12 +906,23 @@ struct Memory::Impl {
     /// trap bit, which the JIT's page table reads check (Core::ArmDynarmic64::MakeJit).
     void TrapReads(u64 first_page, u64 pages, bool trap) {
         if (current_page_table->fastmem_arena) {
+#ifdef __PROSPERO__
+            if (trap) {
+                host_buffer->Ps5WindowExcludeRange(first_page << LICHII_PAGEBITS, pages << LICHII_PAGEBITS);
+            }
+#else
             host_buffer->Protect(first_page << LICHII_PAGEBITS, pages << LICHII_PAGEBITS,
                                  trap ? Common::MemoryPermission{} : Common::MemoryPermission::Read);
+#endif
+#ifndef __PROSPERO__
             return;
+#endif
+            // (The console: the entries' bit as well. Its window cannot show every page, and an instruction that
+            // met one reads through the page table from then on.)
         }
         for (u64 page = first_page; page != first_page + pages; ++page) {
             current_page_table->entries.GetUnchecked(page).SetReadTrap(trap);
+            current_page_table->SyncFast(page);
         }
     }
 
@@ -830,6 +1039,7 @@ struct Memory::Impl {
                        "Mapping memory page without a pointer @ {:016x}", base * LICHII_PAGESIZE);
 
             page_table.entries.ZeroRegion(base, end);
+            page_table.ZeroFast(base, end);
         } else {
             u64 mapping_id = block_count.load(std::memory_order_relaxed);
             constexpr u64 exhausted_count =
@@ -847,6 +1057,7 @@ struct Memory::Impl {
                 auto& entry = page_table.entries.GetUnchecked(base);
 
                 entry.Store(false, type, current_block, host_ptr);
+                page_table.SyncFast(base);
                 ASSERT_MSG(page_table.entries[base].Pointer(),
                            "memory mapping base yield a nullptr within the table");
 
@@ -1109,10 +1320,26 @@ struct Memory::Impl {
             // It may not be a good idea to assume accesses are within the same subaddress (i.e same page)
             // It is often the case the games like to access wildly different addresses. Hence why I propose
             // we should let the compiler just do it's thing...
+            // (with the thread stats) how many writes ask the GPU about their page, what it answers and how long
+            // the asking takes, every 500,000 writes
+            static std::atomic<u64> writes, asks, collects, ask_ticks;
+            const bool count = Kernel::Nx2ThreadStats::g_enabled;
+            if (count && writes.fetch_add(1, std::memory_order_relaxed) % 500000 == 499999) {
+                LOG_INFO(HW_Memory, "Cached writes: {} so far, {} asked the GPU ({} told to collect), {:.0f} ms asking",
+                         writes.load(), asks.load(), collects.load(),
+                         1e3 * static_cast<double>(ask_ticks.load()) /
+                             static_cast<double>(Common::g_wall_clock.GetGuestCNTFRQ()));
+            }
             if (current_area.last_address != subaddress) {
                 // Short circuit the need to check for address/size
+                const u64 ask_begin = count ? system.CoreTiming().GetClockTicks() : 0;
                 auto const do_collection = (address != 0 && size != 0)
                     && system.GPU().OnCPUWrite(address, size);
+                if (count) {
+                    asks.fetch_add(1, std::memory_order_relaxed);
+                    collects.fetch_add(do_collection, std::memory_order_relaxed);
+                    ask_ticks.fetch_add(system.CoreTiming().GetClockTicks() - ask_begin, std::memory_order_relaxed);
+                }
                 if (do_collection) {
                     current_area.last_address = subaddress;
                 } else {
@@ -1180,6 +1407,11 @@ struct Memory::Impl {
 #ifdef HAS_HYPERVISOR
                 hv_vm->Protect(run_start << LICHII_PAGEBITS,
                                (page - run_start) << LICHII_PAGEBITS, run_permission);
+#elif defined(__PROSPERO__)
+                if (run_permission != Common::MemoryPermission::ReadWrite) {
+                    host_buffer->Ps5WindowExcludeRange(run_start << LICHII_PAGEBITS,
+                                                       (page - run_start) << LICHII_PAGEBITS);
+                }
 #else
                 host_buffer->Protect(run_start << LICHII_PAGEBITS,
                                      (page - run_start) << LICHII_PAGEBITS, run_permission);
@@ -1366,6 +1598,25 @@ u8* Memory::GetPointer(Common::ProcessAddress vaddr) {
 
 u8* Memory::GetPointerSilent(Common::ProcessAddress vaddr) {
     return impl->GetPointerSilent(vaddr);
+}
+
+u64 Memory::OwnPhysical([[maybe_unused]] u64 vaddr, u64 physical) const {
+#ifdef __PROSPERO__
+    if (impl->ps5_moved_count.load(std::memory_order_relaxed) != 0) {
+        std::scoped_lock moved_lock{impl->ps5_moved_mutex};
+        auto it = impl->ps5_moved.upper_bound(vaddr);
+        if (it != impl->ps5_moved.begin() && (--it)->first + it->second.size > vaddr) {
+            return DramMemoryMap::Base + it->second.physical + (vaddr - it->first);
+        }
+    }
+#endif
+    return physical;
+}
+
+void Memory::KeepInPlace([[maybe_unused]] Common::ProcessAddress vaddr, [[maybe_unused]] u64 size) {
+#ifdef __PROSPERO__
+    impl->Ps5KeepInPlace(GetInteger(vaddr), size);
+#endif
 }
 
 const u8* Memory::GetPointer(Common::ProcessAddress vaddr) const {

@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/ps5_debug_delay.h"
 #include "common/alignment.h"
 #include "common/display_hdr.h"
 #include "common/div_ceil.h"
@@ -2076,6 +2077,10 @@ private:
     // client may acquire next, four zero words. Nothing is shown yet; every slot is handed back
     // at once (changes.patch's default mask is 0x7fff).
     void PresentClientBuffer(HLERequestContext& ctx) {
+        {
+            static const u64 delay = Common::Ps5DelayTicks("EDEN_PS5_DELAY_PRESENT_US");
+            Common::Ps5DebugDelay(delay);
+        }
         const auto* w = ctx.CommandBuffer();
         ++m_presents;
         if (Kernel::Nx2ThreadStats::g_enabled) {

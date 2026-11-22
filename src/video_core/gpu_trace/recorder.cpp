@@ -566,7 +566,7 @@ void OnCommand(Core::System& system, bool channels_pending, const Tegra::Command
     auto& r = Get();
     std::scoped_lock lock{r.mutex};
     if (!r.writer) {
-        if (g_file_trigger && tick && !g_requested) {
+        if (FileTrigger() && tick && !g_requested) {
             CheckFileTrigger(r);
         }
         if (!g_requested) {

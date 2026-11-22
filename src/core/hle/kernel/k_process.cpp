@@ -10,6 +10,7 @@
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/memory.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_shared_memory.h"
 #include "core/hle/kernel/k_shared_memory_info.h"
@@ -954,8 +955,12 @@ Result KProcess::Run(KernelCore& kernel, s32 priority, size_t stack_size) {
     KProcessAddress stack_top = 0;
     if (stack_size) {
         KProcessAddress stack_bottom;
-        R_TRY(m_page_table.MapPages(std::addressof(stack_bottom), stack_size / PageSize,
-                                    KMemoryState::Stack, KMemoryPermission::UserReadWrite));
+        // (new pages, reached through this mapping alone: the host may keep the bytes where it likes)
+        Core::Memory::t_exclusive_mapping = true;
+        const Result mapped = m_page_table.MapPages(std::addressof(stack_bottom), stack_size / PageSize,
+                                                    KMemoryState::Stack, KMemoryPermission::UserReadWrite);
+        Core::Memory::t_exclusive_mapping = false;
+        R_TRY(mapped);
 
         stack_top = stack_bottom + stack_size;
         m_main_thread_stack_size = stack_size;

@@ -39,6 +39,7 @@
 #include "input_common/main.h"
 #include "network/network.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_trace/replay.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
@@ -327,6 +328,22 @@ void Setup() {
 
 // Lichii's settings for this game, as the desktop frontend applies them: config.ini (loaded at start, and what the
 // menu's Settings change), then the game's own custom/<title ID>.ini over it when there is one.
+// (experiments: settings-override.txt's "setting=value" lines, by the settings' config names, over the config)
+void ApplySettingOverrides() {
+    std::ifstream overrides(std::string{kRoot} + "/settings-override.txt");
+    for (std::string line; std::getline(overrides, line);) {
+        const auto equals = line.find('=');
+        if (equals == std::string::npos) {
+            continue;
+        }
+        const auto found = Settings::values.linkage.by_key.find(line.substr(0, equals));
+        if (found != Settings::values.linkage.by_key.end()) {
+            found->second->LoadString(line.substr(equals + 1));
+            say("setting %s = %s", found->first.c_str(), found->second->ToString().c_str());
+        }
+    }
+}
+
 void LoadGameSettings(const std::string& game) {
     Common::FS::SetEdenPath(Common::FS::EdenPath::KeysDir, Eden::AssetsPath("keys"));
     const uint64_t title_id = eden_game_title_id(game.c_str());
@@ -341,19 +358,7 @@ void LoadGameSettings(const std::string& game) {
             }
         }
     }
-    // (experiments: settings-override.txt's "setting=value" lines, by the settings' config names, over the config)
-    std::ifstream overrides(std::string{kRoot} + "/settings-override.txt");
-    for (std::string line; std::getline(overrides, line);) {
-        const auto equals = line.find('=');
-        if (equals == std::string::npos) {
-            continue;
-        }
-        const auto found = Settings::values.linkage.by_key.find(line.substr(0, equals));
-        if (found != Settings::values.linkage.by_key.end()) {
-            found->second->LoadString(line.substr(equals + 1));
-            say("setting %s = %s", found->first.c_str(), found->second->ToString().c_str());
-        }
-    }
+    ApplySettingOverrides();
     say("launch: %s (title %016llx), %s", game.c_str(), static_cast<unsigned long long>(title_id),
         Settings::IsDockedMode() ? "docked" : "handheld");
 }
@@ -600,7 +605,7 @@ Ended Play(const std::string& game) {
             LOG_INFO(Frontend, "PS5 memory: driver {} MiB of a {} MiB pool ({} MiB available), touch-backed {} MiB, "
                                "executable {} MiB, heap {} MiB ({} in blocks), largest free direct block {} MiB; "
                                "flexible {} MiB free of {}",
-                     driver >> 20, pool >> 20, available >> 20, stats.committed_bytes >> 20, jit_bytes >> 20,
+                     driver >> 20, pool >> 20, available >> 20, (stats.committed_bytes + Common::Ps5OwnUnitBytes()) >> 20, jit_bytes >> 20,
                      heap.mapped_bytes >> 20, heap.in_use_bytes >> 20, largest >> 20, flexible_free >> 20,
                      flexible >> 20);
             if (Exists(std::string{kRoot} + "/vm-map.txt")) {
@@ -674,8 +679,29 @@ Ended Play(const std::string& game) {
 
 } // namespace
 
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+// An instrumented build (docs/ps5/pgo.md). The title never reaches exit(), so main writes the counters itself.
+extern "C" void __llvm_profile_set_filename(const char*);
+extern "C" int __llvm_profile_write_file(void);
+struct ProfileWriter {
+    ProfileWriter() {
+        std::error_code error;
+        std::filesystem::create_directories(std::string{kRoot} + "/pgo", error);
+        __llvm_profile_set_filename("/data/lichii-new/pgo/lichii-%m.profraw");
+    }
+    ~ProfileWriter() {
+        say("profile written: %d", __llvm_profile_write_file());
+    }
+};
+#endif
+
+void FastmemProbe(); // (fastmem_probe.cpp)
+
 int main() {
     platform_init("Lichii");
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+    const ProfileWriter profile_writer;
+#endif
     try {
         Setup();
     } catch (const std::exception& exception) {
@@ -685,6 +711,34 @@ int main() {
     const std::string quit = std::string{kRoot} + "/quit.txt";
     std::error_code error;
     std::filesystem::remove(quit, error);
+    if (Exists(std::string{kRoot} + "/fastmem-probe.txt")) {
+        FastmemProbe();
+        std::filesystem::remove(std::string{kRoot} + "/fastmem-probe.txt", error);
+        say("exit status 0 (fastmem probe)");
+        return 0;
+    }
+    // replay.txt: a GPU trace's path (docs/nx2/gpu-trace.md), replayed without a game for its frame times, which
+    // land in replay/frames.json. The same commands every run: the A/B for the GPU threads.
+    if (std::ifstream replay(std::string{kRoot} + "/replay.txt"); replay) {
+        VideoCommon::GpuTrace::ReplayOptions options;
+        std::string trace;
+        std::getline(replay, trace);
+        options.trace = trace;
+        options.out = std::string{kRoot} + "/replay";
+        // EDEN_PS5_REPLAY_CAPTURE=1: every frame as a PNG with its hash, to compare pictures (slow).
+        options.timing_only = std::getenv("EDEN_PS5_REPLAY_CAPTURE") == nullptr;
+        Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+        ApplySettingOverrides();
+        Core::System system;
+        EmuWindowPS5 window;
+        window.SetSystem(&system);
+        options.window = &window;
+        std::string replay_error;
+        const bool done = VideoCommon::GpuTrace::Replay(system, options, replay_error);
+        say("exit status %d (replay: %s)", done ? 0 : 1, done ? "done" : replay_error.c_str());
+        std::filesystem::remove(std::string{kRoot} + "/replay.txt", error);
+        return done ? 0 : 1;
+    }
     std::string launch_error;
     std::string game = LaunchFile();
     for (;;) {

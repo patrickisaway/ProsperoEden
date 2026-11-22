@@ -139,8 +139,8 @@ void EndRun(KThread* thread, size_t core, u64 start, u64 end, Exit exit, u32 svc
 
 /// KScheduler::SwitchThread: `from` ran `from_ticks` on its core until `now`.
 void OnSwitch(KThread* from, KThread* to, s64 now, s64 from_ticks);
-/// KScheduler::OnThreadStateChanged, under the scheduler lock.
-void OnStateChanged(KThread* thread, s64 now, bool was_waiting, bool now_runnable,
+/// KScheduler::OnThreadStateChanged, under the scheduler lock. `waker` is the thread this host thread runs.
+void OnStateChanged(KThread* thread, KThread* waker, s64 now, bool was_waiting, bool now_runnable,
                     bool now_waiting);
 /// The client thread of a PresentClientBuffer request.
 void OnPresent(KThread* client);

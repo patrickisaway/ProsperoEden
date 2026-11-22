@@ -26,6 +26,7 @@
 
 #include <fmt/format.h>
 
+#include "common/ps5_debug_delay.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 
 #include "common/assert.h"
@@ -3937,6 +3938,11 @@ void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
 }
 
 void RasterizerVulkan::TickFrame() {
+    {
+        static const u64 delay = Common::Ps5DelayTicks("EDEN_PS5_DELAY_BACK_US");
+        Common::Ps5DebugDelay(delay);
+        Common::g_ps5_delay_frame.fetch_add(1, std::memory_order_relaxed);
+    }
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
     if (VideoCore::Nx2Debug::HasRequests()) {

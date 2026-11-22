@@ -16,7 +16,7 @@ if [ -n "${RACE_SAVE:-}" ]; then
 fi
 # (L+R and A in turn until ~52 s: the world map and the title sometimes wait for L+R, the controller prompt; then A
 # alone, before the character select, where L and R would move the cursor)
-keys="W:30000 $(for i in $(seq 6); do printf 'L+R:300 W:1500 A:300 W:1500 '; done)$(for i in $(seq 68); do printf 'A:3000 W:150 '; done)"
+keys="W:30000 $(for i in $(seq 6); do printf 'L+R:300 W:1500 A:300 W:1500 '; done)$(for i in $(seq ${RACE_HOLDS:-68}); do printf 'A:3000 W:150 '; done)"
 printf '%s\n' "$keys" | curl -s --max-time 10 -T - "$ftp/game-keys.txt"
 { printf 'EDEN_NX2_GUEST_THREAD_STATS=1\n'; for line in "$@"; do printf '%s\n' "$line"; done; } |
     curl -s --max-time 10 -T - "$ftp/debug-env.txt"

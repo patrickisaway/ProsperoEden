@@ -62,6 +62,11 @@ enum : u64 {
     DEFAULT_STACK_SIZE = 0x100000,
 };
 
+/// Set by the kernel around a mapping whose pages the guest can reach through no other mapping while it lasts (a
+/// stack: its source is locked). A host whose fastmem window needs a guest page and its memory to line up on a
+/// larger page (the PS5's 16 KiB) may then keep the bytes elsewhere for as long as the mapping lives.
+inline thread_local bool t_exclusive_mapping = false;
+
 /// Central class that handles all memory operations and state.
 class Memory {
 public:
@@ -159,6 +164,14 @@ public:
      */
     u8* GetPointer(Common::ProcessAddress vaddr);
     u8* GetPointerSilent(Common::ProcessAddress vaddr);
+
+    /// A range a host moved under an exclusive mapping goes back to the guest's own pages and stays there: for
+    /// memory about to be reached by its physical address (a device mapping).
+    void KeepInPlace(Common::ProcessAddress vaddr, u64 size);
+
+    /// The emulated physical address of the guest's own page at `vaddr`, given the one its host pointer names:
+    /// they differ only for a page a host moved under an exclusive mapping.
+    [[nodiscard]] u64 OwnPhysical(u64 vaddr, u64 physical) const;
 
     template <typename T>
     T* GetPointer(Common::ProcessAddress vaddr) {

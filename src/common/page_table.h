@@ -179,6 +179,32 @@ struct PageTable {
     SparseLargeVector<PageEntryData> entries;
     static_assert(sizeof(PageEntryData) == 8);
 
+    /// The JIT's own two tables (the PS5, where most of the busy memory has no fastmem view): a page's host minus
+    /// guest address as a plain word, or 0 where the access takes the slow path. `fast[page]` is for reads (0
+    /// under a read trap, or on a marked page where reads have no trap bit of their own), `fast[fast_pages + page]`
+    /// for writes (0 on a marked page). A lookup is then a load and a test, with no bit to test, mask or extend.
+    /// Kept by SyncFast after every change of an entry.
+    SparseLargeVector<u64> fast;
+    std::size_t fast_pages{};
+    bool fast_reads_under_mark{};
+
+    void SyncFast(std::size_t page) noexcept {
+        if (fast_pages == 0) {
+            return;
+        }
+        const auto raw = entries.GetUnchecked(page).Raw();
+        const u64 pointer = PageEntryData::ExtractPointer(raw, true);
+        fast.Set(page, (fast_reads_under_mark ? raw.read_trap != 0 : raw.marked != 0) ? 0 : pointer);
+        fast.Set(fast_pages + page, raw.marked != 0 ? 0 : pointer);
+    }
+
+    void ZeroFast(std::size_t begin, std::size_t end) noexcept {
+        if (fast_pages != 0) {
+            fast.ZeroRegion(begin, end);
+            fast.ZeroRegion(fast_pages + begin, fast_pages + end);
+        }
+    }
+
     u8* fastmem_arena{};
     std::size_t current_address_space_width_in_bits{};
     std::size_t current_page_bits{};

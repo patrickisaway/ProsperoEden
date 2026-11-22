@@ -711,6 +711,11 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
     // TODO: this is bad form of ASLR, it sucks
     std::uintptr_t aslr_offset = ((::Settings::values.rng_seed_enabled.GetValue()
         ? ::Settings::values.rng_seed.GetValue() : Common::Random::Random64(0)) << 12) & 0xfff000;
+#ifdef __PROSPERO__
+    // A multiple of the console's 16 KiB page: the executable's memory then lines up with its address there, which
+    // the fastmem window needs to show it (460,000 instructions fell back on it in a T-4C3F0 race).
+    aslr_offset &= ~std::uintptr_t{0x3fff};
+#endif
 
     // Setup the process code layout
     if (process.LoadFromMetadata(system.Kernel(), metadata, code_size, fastmem_base, aslr_offset).IsError()) {

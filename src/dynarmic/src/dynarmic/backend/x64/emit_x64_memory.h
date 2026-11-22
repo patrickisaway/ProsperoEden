@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <bit>
 #include <utility>
 #include "dynarmic/backend/x64/xbyak.h"
@@ -167,13 +168,25 @@ template<>
         code.jnz(abort, code.T_NEAR);
     }
 
+    const int table = read ? 0 : int(ctx.conf.page_table_write_displacement);
     if (ctx.conf.page_table_log2_stride > 3) {
         code.shl(tmp, int(ctx.conf.page_table_log2_stride));
-        code.mov(page, qword[r14 + tmp.cvt64()]);
+        code.mov(page, qword[r14 + tmp.cvt64() + table]);
     } else {
-        code.mov(page, qword[r14 + tmp.cvt64() * int(1 << ctx.conf.page_table_log2_stride)]);
+        code.mov(page, qword[r14 + tmp.cvt64() * int(1 << ctx.conf.page_table_log2_stride) + table]);
     }
 
+    // (diagnostics, docs/ps5/critical-path.md) EDEN_PS5_JIT_LOOKUP_PAD=<n>: n more one-cycle steps on every
+    // lookup, to see what the frame pays for a lookup's length.
+    {
+        static const int pad = [] {
+            const char* const value = std::getenv("EDEN_PS5_JIT_LOOKUP_PAD");
+            return value != nullptr ? std::atoi(value) : 0;
+        }();
+        for (int i = 0; i < pad; ++i) {
+            code.lea(page, code.ptr[page]);
+        }
+    }
     // check for marked bit, use as unmapped if marked (a read: its own bit, where there is one)
     if (const auto marked_bit = read && ctx.conf.page_table_read_marked_bit ? ctx.conf.page_table_read_marked_bit
                                                                              : ctx.conf.page_table_marked_bit) {

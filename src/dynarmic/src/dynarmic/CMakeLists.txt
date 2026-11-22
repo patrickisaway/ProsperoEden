@@ -364,8 +364,9 @@ elseif (APPLE)
         )
     endif()
 elseif (LICHII_PS5)
-    # PS5: no fastmem yet (common/host_memory.cpp backs guest memory as it is touched, with a handler of its own)
-    target_sources(dynarmic PRIVATE backend/exception_handler_generic.cpp)
+    # PS5: the POSIX handler, which asks common/host_memory.cpp first (dynarmic_fault_prehook): guest memory is
+    # backed as it is touched, and its fastmem window shows a page at its first touch.
+    target_sources(dynarmic PRIVATE backend/exception_handler_posix.cpp)
 elseif (UNIX AND NOT HAIKUOS)
     # Haiku lacks <ucontext.h>
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")

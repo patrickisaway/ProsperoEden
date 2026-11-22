@@ -23,7 +23,13 @@ void Ps5ReleaseBackedOnTouch(void* base, size_t size);
 /// A JIT's code cache within 2 GiB above `anchor`, backed (read, write, execute) as code is written; nullptr when no
 /// place is free. Given back with Ps5ReleaseBackedOnTouch. (Also ps5_code_reserve_on_touch, for dynarmic.)
 void* Ps5ReserveCodeOnTouch(size_t size, uintptr_t anchor);
+/// The fastmem window's size as address bits: guest addresses past it go through the page table.
+inline constexpr unsigned Ps5WindowBits = 38;
 bool Ps5DecommitUnit(uintptr_t unit);
+/// (the chain trace) The time this thread spent in guest memory faults since the last call, in ns.
+u64 Ps5TakeFaultNs();
+/// Bytes of the packed range backed by its own units (Ps5Back), which the platform library's count leaves out.
+u64 Ps5OwnUnitBytes();
 /// Memory about to be read whole: the packed and swapped-out units among these addresses (one in each unit is
 /// enough) are brought back by several threads at once.
 void Ps5WarmUnits(const uintptr_t* addresses, size_t count);
@@ -92,6 +98,23 @@ public:
      */
     HostMemory(HostMemory&& other) noexcept;
     HostMemory& operator=(HostMemory&& other) noexcept;
+
+#ifdef __PROSPERO__
+    /// (the fastmem window) A guest 4 KiB page whose memory does not line up with the console's 16 KiB pages at
+    /// its address can be moved: every guest page of one 16 KiB of guest addresses gets its place in one console
+    /// page past the DRAM, whichever mapping it belongs to. The backing offset to map the page at, or 0 for none.
+    /// A page all of whose parts were unmapped reads zero when it is next taken.
+    static constexpr size_t Ps5ArenaBytes = size_t{4} << 30;
+    size_t Ps5ArenaMapPart(u64 guest_address);
+    void Ps5ArenaUnmapPart(u64 guest_address);
+    /// (the fastmem window) The guest pages of [virtual_offset, +length) are shown no more, until they are
+    /// unmapped: for pages whose access the page table's marks decide (the GPU's caching, read traps).
+    void Ps5WindowExcludeRange(size_t virtual_offset, size_t length);
+    /// The 64 KiB units wholly inside [offset, offset + length) are given back: they read zero until written.
+    void Ps5GiveBack(size_t offset, size_t length);
+    /// Copies between backing offsets, leaving out 64 KiB units of the source that hold nothing.
+    void Ps5ArenaCopy(size_t to_offset, size_t from_offset, size_t length);
+#endif
 
     void Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms,
              bool separate_heap);
