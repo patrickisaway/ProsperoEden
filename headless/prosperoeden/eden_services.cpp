@@ -11,6 +11,7 @@
 #include "profiles.h"
 #include "update_notice.h"
 #include "game_name.h"
+#include "home_shortcuts.h"
 #include "native_directory.h"
 #include "reshade_folder.h"
 #include "pe/core/strings.hpp"
@@ -594,6 +595,9 @@ EdenServices::EdenServices(std::string launch_error, Eden::Multiplayer::RoomClie
         Eden::Remote::Start({Eden::ConfigFile("remote"), Eden::CoversDir(), Eden::AssetsPath("roms"),
                              Eden::AssetsPath("updates"), Eden::AssetsPath(".remote-downloads")},
                             WriteCover, ListFolder);
+    // A home screen shortcut removed while ProsperoEden ran last time, and still on the home screen:
+    // its removal finishes once ProsperoEden closes (home_shortcuts.h).
+    Eden::Shortcuts::ResumePendingRemovals();
     // The games played since their save data was last synced after them.
     if (Eden::FilesystemAccess()) {
         std::vector<SyncJob> jobs;
@@ -1533,6 +1537,69 @@ std::vector<pe::ui::Download> EdenServices::downloads() {
         list.push_back(std::move(download));
     }
     return list;
+}
+
+// Home screen shortcuts (home_shortcuts.h): the game's file as the Library knows it, a path in roms/,
+// is what the shortcut asks ProsperoEden to start (headless/forwarded_launch.h).
+std::string EdenServices::shortcut(const pe::ui::Game& game) {
+    return game.remote || game.file.empty() ? std::string{} : Eden::Shortcuts::Find(game.file);
+}
+
+namespace {
+// What the player is told when a shortcut could not be made or removed.
+std::string ShortcutProblem(const Eden::Shortcuts::Result& result) {
+    using Eden::Shortcuts::Outcome;
+    switch (result.outcome) {
+    case Outcome::no_access:
+        return tr("ProsperoEden has no access to the console's files, so it cannot make shortcuts.");
+    case Outcome::no_shadowmount:
+        return tr("Shortcuts need ShadowMountPlus 1.7 or later, with its API turned on.");
+    case Outcome::refused:
+        return fill(tr("ShadowMountPlus did not take the shortcut: {0}"), {result.detail});
+    case Outcome::no_package:
+        return tr("This copy of ProsperoEden has no shortcut files. Install the whole release again.");
+    case Outcome::no_ids:
+        return tr("There are 100 shortcuts already. Remove one first.");
+    case Outcome::not_found:
+        return tr("This game has no shortcut.");
+    default:
+        return tr("The shortcut could not be written. Check the free space.");
+    }
+}
+} // namespace
+
+bool EdenServices::create_shortcut(const pe::ui::Game& game, std::string* message) {
+    if (game.remote || game.file.empty()) {
+        *message = tr("Download the game first.");
+        return false;
+    }
+    const auto result = Eden::Shortcuts::Create(game.name, game.file, game.cover);
+    Eden::Report("shortcut", (result.id + " " + game.file + " " + std::to_string(static_cast<int>(result.outcome)) +
+                              " " + result.detail).c_str());
+    if (result.outcome != Eden::Shortcuts::Outcome::done) {
+        *message = ShortcutProblem(result);
+        return false;
+    }
+    *message = tr("Shortcut made. It appears on the home screen once you close ProsperoEden.");
+    return true;
+}
+
+bool EdenServices::remove_shortcut(const pe::ui::Game& game, std::string* message) {
+    const std::string id = shortcut(game);
+    const auto result = Eden::Shortcuts::Remove(id);
+    Eden::Report("shortcut", (id + " removal " + std::to_string(static_cast<int>(result.outcome)) + " " +
+                              result.detail).c_str());
+    switch (result.outcome) {
+    case Eden::Shortcuts::Outcome::done:
+        *message = tr("Shortcut removed.");
+        return true;
+    case Eden::Shortcuts::Outcome::pending:
+        *message = tr("The shortcut leaves the home screen once you close ProsperoEden.");
+        return true;
+    default:
+        *message = ShortcutProblem(result);
+        return false;
+    }
 }
 
 bool EdenServices::delete_game(const pe::ui::Game& game, std::string* message) {

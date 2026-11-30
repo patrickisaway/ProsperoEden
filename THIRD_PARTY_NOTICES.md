@@ -89,6 +89,10 @@ see `headless/prosperoeden/ui/switch/ASSET_NOTICES.md`.
   `stb_image_write` saves the PC previews and is not part of the app.
 - The launcher's sound effects were generated with
   [ElevenLabs](https://elevenlabs.io) and edited for this project.
+- **[PS5 RetroArch](https://github.com/mihawk-99/PS5_RetroArch)** by Mihawk,
+  GPL-3.0-or-later. The home screen shortcuts (`headless/forwarder`) are adapted
+  from its Game Forwarder (`forwarder/`), and `headless/home_shortcuts.cpp`
+  follows its use of ShadowMountPlus's API (`src/ps5_forwarders.cpp`).
 - `third_party/ps5_pad.hpp` and `third_party/native_audio.hpp` are this
   project's own platform declarations, GPL-3.0-or-later.
 

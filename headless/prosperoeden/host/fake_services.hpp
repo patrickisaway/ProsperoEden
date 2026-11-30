@@ -318,6 +318,27 @@ class FakeServices : public ui::Services
         *message = fill(tr("Exported to {0}."), {"save-export/0100A00B00003000-20261001-213000"});
         return true;
     }
+    // Home screen shortcuts, kept for this session only: the games' files that have one.
+    std::vector<std::string> shortcuts;
+    std::string shortcut(const ui::Game &game) override
+    {
+        const auto found = std::find(shortcuts.begin(), shortcuts.end(), game.file);
+        return found == shortcuts.end() ? std::string{} :
+                                          "PPSA" + std::to_string(99800 + (found - shortcuts.begin()));
+    }
+    bool create_shortcut(const ui::Game &game, std::string *message) override
+    {
+        if (shortcut(game).empty())
+            shortcuts.push_back(game.file);
+        *message = tr("Shortcut made. It appears on the home screen once you close ProsperoEden.");
+        return true;
+    }
+    bool remove_shortcut(const ui::Game &game, std::string *message) override
+    {
+        shortcuts.erase(std::remove(shortcuts.begin(), shortcuts.end(), game.file), shortcuts.end());
+        *message = tr("The shortcut leaves the home screen once you close ProsperoEden.");
+        return true;
+    }
     // Sample mods, for three of the games and their copies: three, the second switched off, the third with one cheat
     // beside its files; and two of cheats alone, the cheats folder with cheats chosen one by one
     // (its two frame rates replace each other) and a loose file of one cheat. None when has_mods

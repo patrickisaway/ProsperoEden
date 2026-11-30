@@ -85,6 +85,10 @@ public:
     bool save_import(std::uint64_t title_id, std::string* message) override;
     bool save_export(std::uint64_t title_id, std::string* message) override;
 
+    std::string shortcut(const pe::ui::Game& game) override;
+    bool create_shortcut(const pe::ui::Game& game, std::string* message) override;
+    bool remove_shortcut(const pe::ui::Game& game, std::string* message) override;
+
     std::vector<pe::ui::Mod> mods(std::uint64_t title_id) override;
     bool set_mod_enabled(std::uint64_t title_id, const std::string& name, bool enabled) override;
     bool set_cheat_enabled(std::uint64_t title_id, const std::string& mod, const std::string& cheat,

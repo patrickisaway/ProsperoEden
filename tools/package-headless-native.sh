@@ -57,6 +57,11 @@ make -s -C "$root/headless/self_update_helper" PS5_PAYLOAD_SDK="$template/.deps/
     OUTPUT="$root/build/self-update/self-updater.elf"
 python3 "$root/tools/validate-loader-elf.py" "$root/build/self-update/self-updater.elf"
 cp "$root/build/self-update/self-updater.elf" "$app/self-updater.elf"
+# Home screen shortcuts (headless/forwarder, headless/home_shortcuts.h): the app each shortcut runs
+# and the payload it sends to the loader. The Library copies both into every shortcut it makes.
+bash "$root/tools/build-forwarder.sh"
+mkdir -p "$app/forwarder"
+cp "$root/build/forwarder/eboot.bin" "$root/build/forwarder/launch.elf" "$app/forwarder/"
 cp "$root/sce_sys/"{param.json,icon0.png,pic0.dds,pic1.dds,snd0.at9} "$app/sce_sys/"
 rm -rf "$app/ui"
 cp -a "$root/headless/prosperoeden/ui" "$app/ui"

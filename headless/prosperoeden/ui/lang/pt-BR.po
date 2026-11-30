@@ -2356,3 +2356,75 @@ msgstr "{0}/ (uma pasta por ID de título)"
 #: pe/ui/settings.cpp
 msgid "Crash reports (FTP): {0}\nAttach crash-*.txt and its matching logs to your issue."
 msgstr "Relatórios de falha (FTP): {0}\nAnexe crash-*.txt e os logs correspondentes ao relato do problema."
+
+#: pe/ui/library.cpp
+msgid "Home screen shortcut"
+msgstr "Atalho na tela inicial"
+
+#: pe/ui/library.cpp
+msgid "On the home screen"
+msgstr "Na tela inicial"
+
+#: pe/ui/library.cpp
+msgid "No shortcut"
+msgstr "Sem atalho"
+
+#: pe/ui/library.cpp
+msgid "Make shortcut"
+msgstr "Criar atalho"
+
+#: pe/ui/library.cpp
+msgid "Remove shortcut"
+msgstr "Remover atalho"
+
+#: pe/ui/library.cpp
+msgid "Press again to remove this game's shortcut from the home screen."
+msgstr "Pressione de novo para remover o atalho deste jogo da tela inicial."
+
+#: pe/ui/library.cpp
+msgid "A tile on the PS5's home screen that starts this game directly, as a PS5 game starts. Needs ShadowMountPlus 1.7 or later; the tile appears once ProsperoEden is closed."
+msgstr "Um ícone na tela inicial do PS5 que abre este jogo direto, como um jogo de PS5. Requer o ShadowMountPlus 1.7 ou mais recente; o ícone aparece quando o ProsperoEden é fechado."
+
+#: eden_services.cpp
+msgid "Download the game first."
+msgstr "Baixe o jogo primeiro."
+
+#: eden_services.cpp
+msgid "ProsperoEden has no access to the console's files, so it cannot make shortcuts."
+msgstr "O ProsperoEden não tem acesso aos arquivos do console, então não pode criar atalhos."
+
+#: eden_services.cpp
+msgid "Shortcuts need ShadowMountPlus 1.7 or later, with its API turned on."
+msgstr "Os atalhos precisam do ShadowMountPlus 1.7 ou mais recente, com a API ligada."
+
+#: eden_services.cpp
+msgid "ShadowMountPlus did not take the shortcut: {0}"
+msgstr "O ShadowMountPlus não aceitou o atalho: {0}"
+
+#: eden_services.cpp
+msgid "This copy of ProsperoEden has no shortcut files. Install the whole release again."
+msgstr "Esta cópia do ProsperoEden não tem os arquivos de atalho. Instale a versão completa de novo."
+
+#: eden_services.cpp
+msgid "There are 100 shortcuts already. Remove one first."
+msgstr "Já existem 100 atalhos. Remova um primeiro."
+
+#: eden_services.cpp
+msgid "This game has no shortcut."
+msgstr "Este jogo não tem atalho."
+
+#: eden_services.cpp
+msgid "The shortcut could not be written. Check the free space."
+msgstr "Não foi possível gravar o atalho. Verifique o espaço livre."
+
+#: eden_services.cpp
+msgid "Shortcut made. It appears on the home screen once you close ProsperoEden."
+msgstr "Atalho criado. Ele aparece na tela inicial quando você fechar o ProsperoEden."
+
+#: eden_services.cpp
+msgid "Shortcut removed."
+msgstr "Atalho removido."
+
+#: eden_services.cpp
+msgid "The shortcut leaves the home screen once you close ProsperoEden."
+msgstr "O atalho sai da tela inicial quando você fechar o ProsperoEden."

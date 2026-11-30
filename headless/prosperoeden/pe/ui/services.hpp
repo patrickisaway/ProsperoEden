@@ -641,6 +641,22 @@ class Services
         return false;
     }
 
+    // ---- home screen shortcuts: a tile on the PS5's home screen that starts one game ----
+    // The game's shortcut (its title id, "PPSA99800"), or empty when it has none.
+    virtual std::string shortcut(const Game &)
+    {
+        return {};
+    }
+    // Each returns whether it was done, with what to tell the player in message.
+    virtual bool create_shortcut(const Game &, std::string *)
+    {
+        return false;
+    }
+    virtual bool remove_shortcut(const Game &, std::string *)
+    {
+        return false;
+    }
+
     // ---- mods and cheats: patches, replacement files and cheats the player added for a game ----
     virtual std::vector<Mod> mods(std::uint64_t)
     {

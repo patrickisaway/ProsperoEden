@@ -66,6 +66,7 @@ Local-wireless multiplayer through Eden rooms is new in v1.000.110 and experimen
 - **Mods and cheats** - patches and replacement game files from the `mods` folder in the game's folder, and cheats from its `cheats` folder. Each has a list of its own in the game's settings (Triangle in the Library, then **Mods** or **Cheats**), where every mod and every cheat is switched on or off, and a switch for all of them at once.
 - **Performance switches** - seven switches that trade accuracy for speed (compiling a game's code ahead, asynchronous shaders, faster GPU, CPU and DMA emulation, and more) in **Settings > Performance**; see [Performance settings](docs/SETTINGS.md#performance-settings).
 - **Shader cache** - shaders compiled in earlier sessions are loaded when a game starts, so an effect stutters only the first time it appears.
+- **Home screen shortcuts** - a game can have its own tile on the PS5's home screen, with its name and cover, that starts it directly like a PS5 game (Triangle in the Library, then **Home screen shortcut**). Needs ShadowMountPlus 1.7 or later; see [Home screen shortcuts](docs/FORWARDER.md).
 - **In-game shortcuts** - a performance overlay (Touchpad + R1), and Touchpad + L1 to end the game and return to the library. Leaving takes ten seconds at most, also while a game is still loading.
 - **Settings in one place** - a single JSON file under `/data/prosperoeden`, with game volume, mute, and detailed logging options. Logs keep the previous session.
 - **Speed limit** - **Settings > Performance > Speed limit** (and each game's own) lets a game run at 150%, 200%, 300% or without a limit: a game locked to 30 FPS can reach 60 at 200% when the console has time to spare, and a game timed by its frames plays faster with it; see [Speed limit](docs/SETTINGS.md#speed-limit).
@@ -98,7 +99,7 @@ Local-wireless multiplayer through Eden rooms is new in v1.000.110 and experimen
 | [Download sources and RomM](docs/DOWNLOADS.md) | Games from a RomM server or another source in your network, and the download queue |
 | [Mods and cheats](docs/MODS.md) | Patches and replacement game files, and cheats, each in a list of their own |
 | [Multiplayer](docs/MULTIPLAYER.md) | Local wireless play through Eden rooms: setup and current limits |
-| [Forwarders](docs/FORWARDER.md) | Starting a game from its own tile on the PS5's home screen |
+| [Home screen shortcuts](docs/FORWARDER.md) | Making a tile on the PS5's home screen that starts one game, and the launch arguments behind it |
 | [Themes](docs/THEMES.md) | What a launcher theme is made of |
 | [Wallpapers](docs/WALLPAPERS.md) | Your own image behind the launcher's screens, the folder it reads and the formats it supports |
 | [Building](docs/BUILDING.md) | Building from source, and how releases are made |

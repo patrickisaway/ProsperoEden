@@ -152,10 +152,12 @@ void Launcher::press_home(Key key)
                                  services_.save_import_source(game.title_id) : SaveSource::none;
             import_armed_ = false;
             delete_armed_ = false;
+            shortcut_armed_ = false;
+            shortcut_ = services_.shortcut(game);
             read_mods(games_[static_cast<std::size_t>(library_.selected)]);
             open_modal(Modal::game);
             pane_.snap(0.0f);
-            game_rows_.visible = 11;
+            game_rows_.visible = 12;
             game_rows_.pitch = game_kind_pitch();
             game_rows_.reset(dialog_rows(Modal::game), 0);
             return;

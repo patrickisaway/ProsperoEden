@@ -43,6 +43,10 @@ msgstr ""
 msgid "A pairing is running already."
 msgstr ""
 
+#: pe/ui/library.cpp
+msgid "A tile on the PS5's home screen that starts this game directly, as a PS5 game starts. Needs ShadowMountPlus 1.7 or later; the tile appears once ProsperoEden is closed."
+msgstr ""
+
 #: pe/ui/browse.cpp
 msgid "ABOUT"
 msgstr ""
@@ -246,6 +250,10 @@ msgstr ""
 
 #: pe/ui/pairing.cpp
 msgid "Check that the code there is this one, and approve."
+msgstr ""
+
+#: pe/ui/browse.cpp
+msgid "Check updates"
 msgstr ""
 
 #: pe/ui/remote.cpp
@@ -531,6 +539,10 @@ msgstr ""
 msgid "Download size: {0}"
 msgstr ""
 
+#: eden_services.cpp
+msgid "Download the game first."
+msgstr ""
+
 #: pe/ui/library.cpp
 msgid "Download the game to change its settings."
 msgstr ""
@@ -697,6 +709,10 @@ msgid "FPS overlay"
 msgstr ""
 
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
+msgid "Frame gen method"
+msgstr ""
+
+#: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "Frame gen multiplier"
 msgstr ""
 
@@ -710,6 +726,10 @@ msgstr ""
 
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "Frame generation needs Lossless.dll, from Lossless Scaling, in the lossless folder."
+msgstr ""
+
+#: pe/ui/settings.cpp
+msgid "Frame generation needs MihawkGen weights (network.fgw)."
 msgstr ""
 
 #: pe/ui/settings.cpp
@@ -828,6 +848,10 @@ msgstr ""
 #. The menu's first section, its opening screen (not a house, and not the PS5's own home screen).
 #: pe/ui/browse.cpp, pe/ui/library.cpp, pe/ui/multiplayer.cpp, pe/ui/settings.cpp, pe/ui/shell.cpp
 msgid "Home"
+msgstr ""
+
+#: pe/ui/library.cpp
+msgid "Home screen shortcut"
 msgstr ""
 
 #: pe/ui/library.cpp, pe/ui/settings.cpp
@@ -1021,6 +1045,10 @@ msgstr ""
 msgid "Lowest GPU accuracy: faster in demanding games, and graphics can be wrong."
 msgstr ""
 
+#: pe/ui/library.cpp
+msgid "Make shortcut"
+msgstr ""
+
 #: pe/ui/settings.cpp
 msgid "Make the menu easier to see and follow."
 msgstr ""
@@ -1168,6 +1196,10 @@ msgstr ""
 msgid "No server to pair with: add a RomM server to sources.json, or set save-sync.json up over FTP."
 msgstr ""
 
+#: pe/ui/library.cpp
+msgid "No shortcut"
+msgstr ""
+
 #: pe/ui/pairing.cpp
 msgid "Nobody approved the code in time."
 msgstr ""
@@ -1222,6 +1254,10 @@ msgstr ""
 #. A setting that is switched on.
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "On"
+msgstr ""
+
+#: pe/ui/library.cpp
+msgid "On the home screen"
 msgstr ""
 
 #. Short tag on a folder row.
@@ -1378,6 +1414,10 @@ msgstr ""
 msgid "Press again to delete the game and its updates and DLC from the console. Save data and settings are kept."
 msgstr ""
 
+#: pe/ui/library.cpp
+msgid "Press again to remove this game's shortcut from the home screen."
+msgstr ""
+
 #. Asked before a save is imported over the one in use.
 #: pe/ui/library.cpp
 msgid "Press again to replace this game's save. The current one is backed up."
@@ -1429,6 +1469,10 @@ msgstr ""
 
 #: eden_services.cpp
 msgid "ProsperoEden could not get access to the console's storage, so it cannot read your settings, saves and games. Nothing was changed. Close ProsperoEden and open it again. (Code {0})"
+msgstr ""
+
+#: eden_services.cpp
+msgid "ProsperoEden has no access to the console's files, so it cannot make shortcuts."
 msgstr ""
 
 #: pe/ui/browse.cpp
@@ -1527,6 +1571,10 @@ msgstr ""
 
 #: pe/ui/profiles.cpp
 msgid "Remove"
+msgstr ""
+
+#: pe/ui/library.cpp
+msgid "Remove shortcut"
 msgstr ""
 
 #: pe/ui/profiles.cpp
@@ -1668,9 +1716,8 @@ msgstr ""
 msgid "Saved. Reopen ProsperoEden to use this folder."
 msgstr ""
 
-#. About the Update notices switch; homebrew.page is a site's name and stays as it is; About is the menu's last section (use its translation).
 #: pe/ui/settings.cpp
-msgid "Says when homebrew.page has a newer version. Off, only About names it."
+msgid "Says when your fork has a newer GitHub release. Off, only About names it."
 msgstr ""
 
 #: pe/ui/pairing.cpp
@@ -1740,6 +1787,22 @@ msgstr ""
 
 #: pe/ui/remote.cpp
 msgid "Several sources have this game. Which one should it come from?"
+msgstr ""
+
+#: eden_services.cpp
+msgid "ShadowMountPlus did not take the shortcut: {0}"
+msgstr ""
+
+#: eden_services.cpp, host/fake_services.hpp
+msgid "Shortcut made. It appears on the home screen once you close ProsperoEden."
+msgstr ""
+
+#: eden_services.cpp
+msgid "Shortcut removed."
+msgstr ""
+
+#: eden_services.cpp
+msgid "Shortcuts need ShadowMountPlus 1.7 or later, with its API turned on."
 msgstr ""
 
 #: pe/ui/settings.cpp
@@ -1936,9 +1999,8 @@ msgstr ""
 msgid "The profile's save data syncs with the server from now on."
 msgstr ""
 
-#. Shown at the end of release notes that were cut short; homebrew.page is a site's name and stays as it is.
 #: pe/ui/update.cpp
-msgid "The rest is on the app's page on homebrew.page."
+msgid "The rest is on your fork's GitHub release page."
 msgstr ""
 
 #: pe/ui/save_sync.cpp
@@ -1947,6 +2009,14 @@ msgstr ""
 
 #: pe/ui/save_sync.cpp
 msgid "The server runs RomM {0}; the save sync needs RomM {1} or newer. Update the server: until then no save data is synced with it."
+msgstr ""
+
+#: eden_services.cpp
+msgid "The shortcut could not be written. Check the free space."
+msgstr ""
+
+#: eden_services.cpp, host/fake_services.hpp
+msgid "The shortcut leaves the home screen once you close ProsperoEden."
 msgstr ""
 
 #: pe/ui/remote.cpp
@@ -1966,8 +2036,16 @@ msgstr ""
 msgid "Theme and launcher settings."
 msgstr ""
 
+#: eden_services.cpp
+msgid "There are 100 shortcuts already. Remove one first."
+msgstr ""
+
 #: pe/ui/save_sync.cpp
 msgid "This console and the server both have save data the other does not know. Which one should stay? The other is kept as a backup."
+msgstr ""
+
+#: eden_services.cpp
+msgid "This copy of ProsperoEden has no shortcut files. Install the whole release again."
 msgstr ""
 
 #: pe/ui/browse.cpp
@@ -1985,6 +2063,10 @@ msgstr ""
 
 #: eden_services.cpp
 msgid "This game has no save to export yet."
+msgstr ""
+
+#: eden_services.cpp
+msgid "This game has no shortcut."
 msgstr ""
 
 #: pe/ui/library.cpp
@@ -2124,9 +2206,8 @@ msgstr ""
 msgid "Version {0}"
 msgstr ""
 
-#. {0}: the newer release's number, for example 1.000.050; homebrew.page is a site's name and stays as it is.
 #: pe/ui/browse.cpp, pe/ui/launcher.cpp
-msgid "Version {0} is on homebrew.page"
+msgid "Version {0} is on your fork's GitHub releases"
 msgstr ""
 
 #. Update dialog: a newer release of this app; {0} is its number, for example 1.000.060.

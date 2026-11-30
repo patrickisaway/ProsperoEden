@@ -52,12 +52,14 @@ enum GameRow : int
     row_language,
     row_mods,
     row_cheats,
-    row_save,   // in builds that move saves
+    row_shortcut, // a tile on the PS5's home screen that starts the game (home_shortcuts.h)
+    row_save,     // in builds that move saves
     row_delete, // a game a download source has: deleted from the console
 };
 constexpr const char *kKindNames[] = {TR("Console mode"), TR("Video"),    TR("Performance"),
                                       TR("Audio"),        TR("Controls"), TR("System"),
                                       TR("Language"),     TR("Mods"),     TR("Cheats"),
+                                      TR("Home screen shortcut"),
                                       TR("Save data"),    TR("Delete from console")};
 
 // The mod Eden makes of a game's cheats folder (headless/mods.h), named in the player's language.
@@ -460,10 +462,12 @@ void Launcher::press_library(Key key)
                              services_.save_import_source(game->title_id) : SaveSource::none;
         import_armed_ = false;
         delete_armed_ = false;
+        shortcut_armed_ = false;
+        shortcut_ = services_.shortcut(*game);
         read_mods(games_[static_cast<std::size_t>(library_.selected)]);
         open_modal(Modal::game);
         pane_.snap(0.0f);
-        game_rows_.visible = 11;
+        game_rows_.visible = 12;
         game_rows_.pitch = game_kind_pitch();
         game_rows_.reset(dialog_rows(Modal::game), 0);
         return;
@@ -821,8 +825,9 @@ int Launcher::game_row(int row) const
 
 float Launcher::game_kind_pitch() const
 {
-    // Eleven rows at the usual pitch would run into the hints.
-    return dialog_rows(Modal::game) > 10 ? kKindPitch - 8.0f : kKindPitch;
+    // Eleven rows at the usual pitch would run into the hints, and twelve at the next one.
+    const int rows = dialog_rows(Modal::game);
+    return rows > 11 ? kKindPitch - 14.0f : rows > 10 ? kKindPitch - 8.0f : kKindPitch;
 }
 
 void Launcher::press_game(Key key)
@@ -852,6 +857,7 @@ void Launcher::press_game(Key key)
             message_.clear();
             import_armed_ = false;
             delete_armed_ = false;
+            shortcut_armed_ = false;
             cue(Cue::focus);
         }
         return;
@@ -900,6 +906,36 @@ void Launcher::press_game(Key key)
         modal_ = modal_shown_ = Modal::cheats;
         message_.clear();
         cue(Cue::open);
+        return;
+    }
+    if (kind == row_shortcut)
+    {
+        // A home screen shortcut: Cross makes one, or (twice) removes the one there is.
+        if (key != Key::cross)
+            return;
+        std::string result;
+        if (shortcut_.empty())
+        {
+            const bool made = services_.create_shortcut(game, &result);
+            if (made)
+                shortcut_ = services_.shortcut(game);
+            say(result, !made);
+            cue(made ? Cue::saved : Cue::error);
+            return;
+        }
+        if (!shortcut_armed_)
+        {
+            shortcut_armed_ = true;
+            say(tr("Press again to remove this game's shortcut from the home screen."), true);
+            cue(Cue::notify);
+            return;
+        }
+        shortcut_armed_ = false;
+        const bool removed = services_.remove_shortcut(game, &result);
+        if (removed)
+            shortcut_.clear();
+        say(result, !removed);
+        cue(removed ? Cue::saved : Cue::error);
         return;
     }
     if (kind == row_delete)
@@ -1048,6 +1084,8 @@ void Launcher::draw_game_page(Canvas &c, float open)
                             {std::to_string(std::count_if(cheats_.begin(), cheats_.end(),
                                                           [](const GameCheat &cheat) { return cheat.enabled; })),
                              std::to_string(cheats_.size())});
+        case row_shortcut:
+            return shortcut_.empty() ? tr("None") : tr("On the home screen");
         case row_save:
             return import_source_ == SaveSource::ryujinx ? tr("Ryujinx save found") :
                    import_source_ == SaveSource::folder ? tr("Save folder found") : tr("Nothing to import");
@@ -1063,6 +1101,7 @@ void Launcher::draw_game_page(Canvas &c, float open)
                which == row_mods ? !mods_.empty() && game.mods_enabled :
                which == row_cheats ? !cheats_.empty() && cheats_enabled_ :
                which == row_save ? import_source_ != SaveSource::none :
+               which == row_shortcut ? !shortcut_.empty() :
                which == row_delete ? false : game_overrides(which - row_video) > 0;
     };
     // The highlight: whole while the focus is on the kinds, quieter once it is on the rows.
@@ -1092,6 +1131,8 @@ void Launcher::draw_game_page(Canvas &c, float open)
         draw_mods_pane(c, middle, active);
     else if (kind == row_cheats)
         draw_cheats_pane(c, middle, active);
+    else if (kind == row_shortcut)
+        draw_shortcut_pane(c, middle);
     else if (kind == row_save || kind == row_delete)
         draw_save_pane(c, middle, kind == row_delete);
     else
@@ -1154,6 +1195,12 @@ void Launcher::draw_game_page(Canvas &c, float open)
                 {Pad::updown, TR("Select")}, {Pad::leftright, TR("Change")}, {Pad::circle, TR("Back")}};
             hints(kChange, 3);
         }
+    }
+    else if (kind == row_shortcut)
+    {
+        static constexpr Hint kMake[] = {{Pad::cross, TR("Make shortcut")}, {Pad::circle, TR("Back")}};
+        static constexpr Hint kRemove[] = {{Pad::cross, TR("Remove shortcut")}, {Pad::circle, TR("Back")}};
+        hints(shortcut_.empty() ? kMake : kRemove, 2);
     }
     else if (kind == row_delete)
     {
@@ -1363,6 +1410,22 @@ void Launcher::draw_save_pane(Canvas &c, const Rect &pane, bool removing)
     text_shrink(c, game.name, x, baseline(r.y + 118.0f, 32.0f, 22.0f), 22.0f, t.meta, width);
 }
 
+// The game's home screen shortcut: whether it has one, and which title it is.
+void Launcher::draw_shortcut_pane(Canvas &c, const Rect &pane)
+{
+    const Theme &t = th();
+    const Game &game = games_[static_cast<std::size_t>(library_.selected)];
+    const Rect r{pane.x, pane.y, pane.w, 232.0f};
+    plate_rest(c, tile_plate(), r);
+    icon(c, Icon::home, r.x + 72.0f, r.y + r.h * 0.5f, 72.0f, shortcut_.empty() ? t.copy : t.accent_pale);
+    const float x = r.x + 144.0f;
+    const float width = r.w - 144.0f - 32.0f;
+    text_shrink(c, shortcut_.empty() ? tr("No shortcut") : tr("On the home screen"), x,
+                baseline(r.y + 70.0f, 40.0f, 28.0f), 28.0f, shortcut_.empty() ? t.copy : t.title, width);
+    text_shrink(c, shortcut_.empty() ? game.name : game.name + "  /  " + shortcut_, x,
+                baseline(r.y + 118.0f, 32.0f, 22.0f), 22.0f, t.meta, width);
+}
+
 // What the kind chosen is about, what the game has of its own in it, and what the menu last said.
 void Launcher::draw_explain_pane(Canvas &c, const Rect &pane, int kind)
 {
@@ -1396,6 +1459,10 @@ void Launcher::draw_explain_pane(Canvas &c, const Rect &pane, int kind)
         break;
     case row_language:
         about = tr("The language games use when they offer it.");
+        break;
+    case row_shortcut:
+        about = tr("A tile on the PS5's home screen that starts this game directly, as a PS5 game starts. "
+                   "Needs ShadowMountPlus 1.7 or later; the tile appears once ProsperoEden is closed.");
         break;
     default:
         break;

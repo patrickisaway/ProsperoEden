@@ -390,6 +390,7 @@ struct RuntimeLauncher::Impl {
         if (name == "pairing") return services.pairing();
         if (name == "room_form") { const auto r=services.room_connection(); return {{"host",r.host},{"port",r.port},{"nickname",r.nickname}}; }
         if (name == "public_rooms") { Json rows=Json::array(); for (const auto& r:room_directory.rooms) rows.push_back({{"name",r.name},{"game",r.game},{"address",r.address},{"port",r.port},{"players",r.players},{"capacity",r.capacity},{"password",r.password},{"compatible",r.compatible}}); return {{"rooms",rows},{"error",room_directory.error},{"refreshing",directory.valid()}}; }
+        if (name == "shortcut") { const auto& g=game(args); return {{"id",services.shortcut(g)}}; }
         if (name == "setup") return {{"details",services.setup_details()},{"save_transfer",services.save_transfer_available()}};
         if (name == "launchers") {
             if (embedded_switch(p.id)) {
@@ -463,6 +464,8 @@ struct RuntimeLauncher::Impl {
         else if (name == "sources.refresh") services.refresh_sources();
         else if (name == "download.start") { const auto& g=game(args); const int source=args.value("source",0); if(source<0 || source>=static_cast<int>(g.sources.size())) throw std::runtime_error("Invalid download source"); ok=services.download(g,source,args.value("first",false)); }
         else if (name == "download.cancel") ok=services.cancel_download(args.at("key"));
+        else if (name == "shortcut.create") { const auto& g=game(args); ok=services.create_shortcut(g,&message); }
+        else if (name == "shortcut.remove") { const auto& g=game(args); ok=services.remove_shortcut(g,&message); }
         else if (name == "game.delete") { const auto& g=game(args); if(!args.value("confirmed",false)) throw std::runtime_error("Confirmation required"); ok=services.delete_game(g,&message); refresh(); }
         else if (name == "room.refresh") { if(!directory.valid()) { stop=false; directory=std::async(std::launch::async,[&]{return services.public_rooms(stop);}); } }
         else if (name == "room.leave") services.leave_room();

@@ -226,6 +226,7 @@ class Launcher
     void draw_mods_pane(Canvas &c, const Rect &pane, bool active);
     void draw_cheats_pane(Canvas &c, const Rect &pane, bool active);
     void draw_save_pane(Canvas &c, const Rect &pane, bool removing);
+    void draw_shortcut_pane(Canvas &c, const Rect &pane);
     void draw_explain_pane(Canvas &c, const Rect &pane, int kind);
     // How many settings the game has of its own, over every kind.
     int game_changes() const;
@@ -526,6 +527,8 @@ class Launcher
     SaveSource import_source_ = SaveSource::none; // what Save data could import for the game
     bool import_armed_ = false;                   // Cross was pressed once: the next one imports
     bool delete_armed_ = false;                   // the same before a game is deleted
+    std::string shortcut_;                        // the game's home screen shortcut (its title id); empty: none
+    bool shortcut_armed_ = false;                 // the same before its shortcut is removed
     ListView game_rows_;                          // the game dialog's rows (more than it shows)
     std::vector<Mod> mods_;                       // the game's mods, read when its dialog opens
     ListView mod_rows_;

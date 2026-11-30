@@ -3306,7 +3306,9 @@ endif()
                 "${EDEN_PORT_DIR}/remote/save_sync.cpp"
                 "${EDEN_PORT_DIR}/remote/romm/romm_client.cpp"
                 "${EDEN_PORT_DIR}/remote/romm/romm_saves.cpp"
-                "${EDEN_PORT_DIR}/remote/romm/romm_source.cpp")
+                "${EDEN_PORT_DIR}/remote/romm/romm_source.cpp"
+                # Home screen shortcuts (home_shortcuts.h): ShadowMountPlus's API over the same HTTP.
+                "${EDEN_PORT_DIR}/home_shortcuts.cpp")
             # The save data's zips (remote/save_archive.h): miniz, as the self-update helper has it.
             add_library(prosperoeden-miniz STATIC
                 "${PORT_ROOT}/third_party/miniz/miniz.c"

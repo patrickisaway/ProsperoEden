@@ -804,7 +804,7 @@ local function render_library()
 end
 
 local categories={"Profiles","Video","Performance","Audio","Accessibility","System","Themes","Downloads","Save sync"}
-local game_categories={"Console mode","Video","Performance","Audio","Controls","System","Mods","Cheats","Save data","Delete from console"}
+local game_categories={"Console mode","Video","Performance","Audio","Controls","System","Mods","Cheats","Home screen shortcut","Save data","Delete from console"}
 local function choice(field,label,values,help) return {field=field,label=label,kind="choice",values=values,help=help} end
 local function toggle(field,label,help) return {field=field,label=label,kind="toggle",help=help} end
 local function button(label,action) return {label=label,kind="button",action=action} end
@@ -1307,6 +1307,8 @@ local function modal_rows()
         for i=#rows,1,-1 do
             if rows[i].category=="Mods" then rows[i].value=total==0 and "No mods" or not mods.enabled and "Off" or (enabled.." of "..total.." on")
             elseif rows[i].category=="Cheats" then rows[i].value=#(cheats.cheats or {})==0 and "No cheats" or not cheats.enabled and "Off" or (cheats_on.." of "..#cheats.cheats.." on")
+            elseif rows[i].category=="Home screen shortcut" then
+                if S.game.remote then table.remove(rows,i) else rows[i].value=(Q("shortcut",{game=S.game.handle}).id or "")~="" and "On the home screen" or "None" end
             elseif rows[i].category=="Save data" and not Q("setup").save_transfer then table.remove(rows,i)
             elseif rows[i].category=="Delete from console" and #(S.game.sources or {})==0 then table.remove(rows,i) end
         end
@@ -1337,6 +1339,9 @@ local function modal_rows()
         return rows
     elseif kind=="frame_gen_setup" then return {button("Open built-in launcher","builtin_launcher"),button("Back","cancel")}
     elseif kind=="saves" then return {button("Import save data","save_import"),button("Export save data","save_export")}
+    elseif kind=="shortcut" then
+        if (Q("shortcut",{game=S.game.handle}).id or "")~="" then return {button("Remove shortcut","shortcut_remove")} end
+        return {button("Make shortcut","shortcut_create")}
     elseif kind=="confirm" then return {button("Cancel","cancel"),button("Continue","confirm")}
     elseif kind=="queue" then local rows={};for _,d in ipairs(Q("downloads")) do rows[#rows+1]={label=d.name,kind="button",action="cancel_download",key=d.key,value=d.total>0 and (math.floor(d.done/d.total*100).."%") or "Queued"} end;return rows
     elseif kind=="download_source" then local rows={};for i,name in ipairs(data.game.sources or {}) do rows[#rows+1]=button(name,"download_choose");rows[#rows].index=i end;return rows
@@ -1396,7 +1401,7 @@ local function render_app_update()
         text(row.label,418,y+48,30,C.text,"left",1084)
     end
 end
-local modal_titles={menu_bindings="Menu buttons",game="Game settings",game_options="Game settings",overlay="Overlay options",choice="Choose an option",sort="Sort Software",theme="Basic Theme",launchers="Choose a Launcher",mods="Mods",saves="Save Data",confirm="Are you sure?",queue="Downloads",download_source="Download from",download="Download and play",pair_servers="Choose a Server",sync_profile="Save Sync",sync_launch="Save Sync",sync_after="Save Sync",update="ProsperoEden Update",release_notes="What's New",system_info="System Information",pairing="Pairing"}
+local modal_titles={menu_bindings="Menu buttons",game="Game settings",game_options="Game settings",overlay="Overlay options",choice="Choose an option",sort="Sort Software",theme="Basic Theme",launchers="Choose a Launcher",mods="Mods",saves="Save Data",shortcut="Home Screen Shortcut",confirm="Are you sure?",queue="Downloads",download_source="Download from",download="Download and play",pair_servers="Choose a Server",sync_profile="Save Sync",sync_launch="Save Sync",sync_after="Save Sync",update="ProsperoEden Update",release_notes="What's New",system_info="System Information",pairing="Pairing"}
 local function modal_panel(x,y,w,h,title)
     shadow(x,y+1.5,w,h,0,6,S.modal_surface_shadow or .6);box(x,y,w,h,C.base);text(title,x+42,y+86,48,C.title,"left",w-84)
 end
@@ -1552,7 +1557,7 @@ local function render_modal_content()
     else
         local title=S.modal=="frame_gen_setup" and "Frame gen method" or modal_titles[S.modal] or "Settings";if S.modal=="game_options" then title=S.modal_data.category end
         modal_panel(340,180,1240,720,title)
-        if S.game and (S.modal=="game" or S.modal=="game_options" or S.modal=="mods" or S.modal=="saves") then text(S.game.name,382,314,24,C.meta,"left",1156) end
+        if S.game and (S.modal=="game" or S.modal=="game_options" or S.modal=="mods" or S.modal=="saves" or S.modal=="shortcut") then text(S.game.name,382,314,24,C.meta,"left",1156) end
         if S.modal=="update" then render_app_update()
         elseif S.modal=="frame_gen_setup" then
             text_block("Choose MihawkGen or Lossless Scaling in Settings > Video > Frame gen method. For a game override, use that game's Video settings.",382,370,28,C.copy,1156,40,3)
@@ -1616,7 +1621,7 @@ local function run_button(row,per_game)
     elseif action=="overlay" then show_modal("overlay")
     elseif action=="hud_bit" then local r=A("preferences.set",{hud_fields=S.prefs.hud_fields~(1<<row.bit)});S.prefs=Q("preferences");local on=(S.prefs.hud_fields&(1<<row.bit))~=0;if row.bit==8 then on=not on end;sound(r.ok and (on and "toggle" or "toggle_off") or "error")
     elseif action=="docked" then local r=A("game.docked",{game=S.game.handle,value=not S.game_settings.docked});refresh_game_settings();if r.ok then S.save="Saved for this game. Applies on next launch." end;sound("toggle")
-    elseif action=="game_category" then local name=row.category;if name=="Mods" then show_modal("mods") elseif name=="Cheats" then show_modal("cheats") elseif name=="Save data" then show_modal("saves") elseif name=="Delete from console" then show_modal("confirm",{action="delete_game",title=S.game.name}) else show_modal("game_options",{category=name}) end
+    elseif action=="game_category" then local name=row.category;if name=="Mods" then show_modal("mods") elseif name=="Cheats" then show_modal("cheats") elseif name=="Save data" then show_modal("saves") elseif name=="Home screen shortcut" then show_modal("shortcut") elseif name=="Delete from console" then show_modal("confirm",{action="delete_game",title=S.game.name}) else show_modal("game_options",{category=name}) end
     elseif action=="frame_gen_setup" then show_modal("frame_gen_setup")
     elseif action=="builtin_launcher" then save_state();A("launcher.select",{id="builtin"})
     elseif action=="rng_seed" then local r=A("keyboard.seed",{game=S.game.handle,current=S.game_settings.rng_seed});if r.ok then S.keyboard_target={kind="seed"} end
@@ -1673,6 +1678,8 @@ local function run_button(row,per_game)
     elseif action=="mods_folder" then A("mods.folder",{game=S.game.handle})
     elseif action=="save_import" then show_modal("confirm",{action="save_import"})
     elseif action=="save_export" then local r=A("save.export",{game=S.game.handle});S.message=r.message or S.message
+    elseif action=="shortcut_create" then local r=A("shortcut.create",{game=S.game.handle});S.message=r.message or S.message;sound(r.ok and "saved" or "error")
+    elseif action=="shortcut_remove" then show_modal("confirm",{action="shortcut_remove"})
     elseif action=="refresh_sources" then A("sources.refresh")
     elseif action=="download_source" then close_modal();open("library");A("library.refresh")
     elseif action=="queue" then show_modal("queue")
@@ -1725,6 +1732,7 @@ local function run_button(row,per_game)
     elseif action=="confirm" then local data=S.modal_data
         if data.action=="delete_game" then A("game.delete",{game=S.game.handle,confirmed=true})
         elseif data.action=="save_import" then local r=A("save.import",{game=S.game.handle});S.message=r.message or S.message
+        elseif data.action=="shortcut_remove" then local r=A("shortcut.remove",{game=S.game.handle});S.message=r.message or S.message
         elseif data.action=="remove_profile" then A("profile.remove",{index=S.profile-1});refresh_models();S.profile=clamp(S.profile,1,#S.profiles)
         elseif data.action=="cancel_download" then A("download.cancel",{key=data.key}) end;close_modal(nil,true)
     elseif action=="cancel" then close_modal()
@@ -1756,7 +1764,7 @@ local function input(event)
             elseif S.modal=="choice" and S.modal_data.menu_action then local action=S.modal_data.menu_action;show_modal("menu_bindings",nil,"back");S.modal_row=action
             elseif S.screen=="about" and (S.modal=="update" or S.modal=="system_info" or S.modal=="release_notes") then if S.modal=="release_notes" then show_modal("update",nil,"back") else close_modal("back") end
             elseif S.modal=="choice" and S.modal_data.return_category then local data=S.modal_data;show_modal("game_options",{category=data.return_category},false);S.modal_row=data.return_row;sound("modal_close")
-            elseif S.modal=="game_options" or S.modal=="mods" or S.modal=="cheats" or S.modal=="saves" then show_modal("game",nil,"back")
+            elseif S.modal=="game_options" or S.modal=="mods" or S.modal=="cheats" or S.modal=="saves" or S.modal=="shortcut" then show_modal("game",nil,"back")
             elseif S.modal=="sort" or S.modal=="overlay" then close_modal("back")
             elseif S.modal=="sync_launch" then A("launch.cancel");close_modal()
             elseif S.modal=="sync_after" then A("sync.answer",{choice="neither"});close_modal()
