@@ -23,6 +23,7 @@ extern "C" {
 #include <future>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sys/stat.h>
 
@@ -807,4 +808,31 @@ const std::string& RuntimeLauncher::active_id()const{return impl_->active;}
 const std::string& RuntimeLauncher::error()const{return impl_->last_error;}
 bool RuntimeLauncher::script_active()const{return impl_->pack!=nullptr;}
 const RuntimeLoadingScene* RuntimeLauncher::loading_scene()const{return impl_->pack?impl_->pack->loading.get():nullptr;}
+// The loading screen of the launcher the user has chosen, without starting it: a game started from
+// a home screen shortcut never shows the launcher, and still opens on the theme's own screen. The
+// choice is made as the constructor above makes it; none for the built-in launcher or a pack that
+// has no loading scene or cannot be read.
+std::optional<RuntimeLoadingScene> active_loading_scene(const std::string& theme, const std::string& data_root,
+                                                        const std::string& ui_root) {
+    try {
+        struct stat safe{};
+        if(stat((data_root+"/config/force-builtin-launcher").c_str(),&safe)==0) return std::nullopt;
+        std::string selected="builtin";
+        try { selected=read_json(data_root+"/config/launcher.json").value("selected","builtin"); } catch(...) {}
+        if(theme=="switch") selected=std::string(kEmbeddedSwitch);
+        if(theme=="switch-oled") selected=std::string(kEmbeddedSwitchOled);
+        if(selected=="builtin" || !identifier(selected)) return std::nullopt;
+        const bool embedded=embedded_switch(selected);
+        const std::string folder=embedded ? ui_root+"/switch" : data_root+"/launchers/"+selected;
+        runtime_fs::check(folder, runtime_fs::Kind::directory);
+        const auto manifest=read_json(pack_path(folder,"manifest.json"));
+        if(manifest.at("id")!=(embedded ? std::string(kEmbeddedSwitch) : selected) || manifest.at("schema")!=1 ||
+           !manifest.contains("loading_scene")) return std::nullopt;
+        const auto model=read_json(pack_path(folder,manifest.at("loading_scene")));
+        return prepare_loading_scene(model,[&](const std::string& name){return pack_path(folder,name);});
+    } catch(const std::exception& error) {
+        std::fprintf(stderr,"PE_LOADING_SCENE unavailable: %s\n",error.what());
+        return std::nullopt;
+    }
+}
 }

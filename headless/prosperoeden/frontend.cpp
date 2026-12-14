@@ -455,3 +455,18 @@ std::string SelectProsperoEdenGame(Eden::Multiplayer::RoomClient& rooms, const s
     static bool first_start = true;
     return RunApp(launch_error, std::exchange(first_start, false), rooms);
 }
+
+void PrepareForwardedLoadingScene() {
+    // A game started from a home screen shortcut skips the launcher; its loading screen is still
+    // the chosen theme's (the Switch theme's: the console's own game start).
+    auto scene = pe::ui::active_loading_scene(Eden::LoadPreferences().theme, Eden::kDataDir, Eden::AppFile("ui"));
+    if (!scene) {
+        Eden::Loading::SetRuntimeArt({}, false);
+        return;
+    }
+    Eden::Loading::Art art;
+    art.width = scene->atlas.width;
+    art.height = scene->atlas.height;
+    art.rgba = std::move(scene->atlas.rgba);
+    Eden::Loading::SetRuntimeArt(std::move(art), true);
+}

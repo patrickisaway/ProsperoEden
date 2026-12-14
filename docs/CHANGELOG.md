@@ -6,7 +6,7 @@ What changed in each release of ProsperoEden, newest first. A release's notes on
 
 ### New and improved
 
-- **Home screen shortcuts.** A game can have its own tile on the PS5's home screen, with its name and cover, that starts it directly like a PS5 game and returns to the home screen when it ends: Triangle on the game in the Library, then **Home screen shortcut**. It needs ShadowMountPlus 1.7 or later, and the tile appears once ProsperoEden is closed. The same row is in the Switch theme. See [Home screen shortcuts](FORWARDER.md). Adapted from the Game Forwarder of Mihawk's PS5 RetroArch. Not yet tested on a console.
+- **Home screen shortcuts.** A game can have its own tile on the PS5's home screen, with its name and cover, that starts it directly like a PS5 game and returns to the home screen when it ends: Triangle on the game in the Library, then **Home screen shortcut**. It needs ShadowMountPlus 1.7 or later, and the tile appears once ProsperoEden is closed. The same row is in the Switch theme. While the game plays, the console shows the shortcut as the running game, and closing the shortcut closes it. A game started this way opens on the chosen theme's loading screen, the console's own game start with the Switch theme. See [Home screen shortcuts](FORWARDER.md). Adapted from the Game Forwarder of Mihawk's PS5 RetroArch. Running inside the shortcut is not yet tested on a console.
 
 ## v1.005.000
 

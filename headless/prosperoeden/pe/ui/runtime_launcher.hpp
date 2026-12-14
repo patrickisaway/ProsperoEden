@@ -3,6 +3,8 @@
 #include "pe/ui/launcher.hpp"
 #include "pe/ui/runtime_loading.hpp"
 #include <memory>
+#include <optional>
+#include <string>
 
 namespace pe::ui {
 // Native resource and workflow owner for built-in or separately installed launchers.
@@ -35,4 +37,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+// The chosen launcher's loading screen, read without starting the launcher (runtime_launcher.cpp).
+std::optional<RuntimeLoadingScene> active_loading_scene(const std::string& theme, const std::string& data_root,
+                                                        const std::string& ui_root);
 }

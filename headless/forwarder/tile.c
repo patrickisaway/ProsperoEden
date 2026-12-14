@@ -4,13 +4,20 @@
  * Copyright (C) 2026 Mihawk
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * A shortcut is a title of its own (/data/homebrew/<its id>), and a title cannot start another:
- * sceSystemServiceLaunchApp answers a title 0x8094000f, and sceLncUtilLaunchApp is a null import
- * for one. So the shortcut hands the launch to a payload: it writes its own title id into
- * launch.c's slot, sends that payload to the console's ELF loader on 127.0.0.1:9021, and closes.
- * The payload waits for it to go and starts ProsperoEden with the arguments in the shortcut's
- * forward.txt (--rom, --exit-after-game: headless/forwarded_launch.h). What happened is written
- * to the shortcut's tile.log.
+ * First, ProsperoEden runs inside the shortcut's own app: sceSystemServiceLoadExec puts
+ * ProsperoEden's eboot in this process, with the arguments in the shortcut's forward.txt (--rom,
+ * --exit-after-game: headless/forwarded_launch.h). The console then shows the shortcut as the
+ * running game, and closing it closes the game. This needs ProsperoEden's eboot to be readable from
+ * here, that is a jailbreak that opens /data to homebrew apps (as ProsperoEden's
+ * "elevation=existing" says); the shortcut's param.json asks for ProsperoEden's memory and display
+ * modes (headless/home_shortcuts.cpp).
+ *
+ * When that cannot be done, the launch is handed to a payload, as before: a title cannot start
+ * another (sceSystemServiceLaunchApp answers a title 0x8094000f, and sceLncUtilLaunchApp is a null
+ * import for one), so the shortcut writes its own title id into launch.c's slot, sends that
+ * payload to the console's ELF loader on 127.0.0.1:9021, and closes. The payload waits for it to
+ * go and starts ProsperoEden (PPSA99008) with the same arguments. What happened is written to the
+ * shortcut's tile.log.
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -19,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "forwarder.h"
@@ -29,6 +37,9 @@
 #ifndef FORWARDER_LOADER_PORT
 #define FORWARDER_LOADER_PORT 9021
 #endif
+
+/* ProsperoEden's eboot: its usual folder (as PS5SX2 runs its own), then where ShadowMountPlus mounts it. */
+static const char *const kTargets[] = {"/data/homebrew/PPSA99008/eboot.bin", "/system_ex/app/PPSA99008/eboot.bin"};
 
 int sceSystemServiceHideSplashScreen(void);
 int sceSystemServiceLoadExec(const char *path, const char *const *argv);
@@ -116,11 +127,72 @@ static long send_to_loader(const char *payload, long size, int *error)
     return sent;
 }
 
+/* forward.txt's lines into arguments (NULL after the last); their count, 0 without any. */
+static int forward_arguments(char *text, const char *arguments[FORWARDER_MAX_ARGUMENTS + 1])
+{
+    int count = 0;
+    for (char *line = text; line && *line && count < FORWARDER_MAX_ARGUMENTS;)
+    {
+        char *end = strchr(line, '\n');
+        if (end)
+            *end = '\0';
+        const size_t length = strlen(line);
+        if (length && line[length - 1] == '\r')
+            line[length - 1] = '\0';
+        if (*line && strlen(line) < FORWARDER_MAX_ARGUMENT)
+            arguments[count++] = line;
+        line = end ? end + 1 : NULL;
+    }
+    arguments[count] = NULL;
+    return count;
+}
+
+/* ProsperoEden in this process. Returns only when that did not happen. */
+static void run_inside(FILE *log)
+{
+    long size = 0;
+    char *text = read_file(FORWARDER_APP0 "/forward.txt", &size);
+    const char *arguments[FORWARDER_MAX_ARGUMENTS + 1];
+    if (!text || forward_arguments(text, arguments) == 0)
+    {
+        if (log)
+            fprintf(log, "inside: no arguments in forward.txt\n");
+        free(text);
+        return;
+    }
+    for (size_t i = 0; i < sizeof(kTargets) / sizeof(kTargets[0]); i++)
+    {
+        struct stat target;
+        if (stat(kTargets[i], &target) != 0 || target.st_size <= 0)
+        {
+            if (log)
+                fprintf(log, "inside: %s not readable (errno %d)\n", kTargets[i], errno);
+            continue;
+        }
+        if (log)
+        {
+            fprintf(log, "inside: LoadExec(%s)\n", kTargets[i]);
+            fflush(log);
+        }
+        const int result = sceSystemServiceLoadExec(kTargets[i], arguments);
+        if (result == 0)
+            /* The system replaces this process asynchronously; still here after 10 s means it
+             * did not. */
+            for (int wait = 0; wait < 100; wait++)
+                usleep(100000);
+        if (log)
+            fprintf(log, "inside: LoadExec(%s) = %08x, still running\n", kTargets[i], (unsigned)result);
+    }
+    free(text);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
     FILE *log = fopen(FORWARDER_APP0 "/tile.log", "w");
+    run_inside(log);
+    /* From here, the hand-over to ProsperoEden's own title. */
     sceSystemServiceHideSplashScreen();
     long param_size = 0, payload_size = 0;
     char *param = read_file(FORWARDER_APP0 "/sce_sys/param.json", &param_size);

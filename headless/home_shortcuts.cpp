@@ -227,24 +227,39 @@ Known AskKnown() {
 
 // ---- what a shortcut holds -------------------------------------------------------------------
 
-// The shortcut's param.json: ProsperoEden's own fields, with this shortcut's id and name, as PS5
-// RetroArch's shortcuts carry them on the console.
+// The shortcut's param.json: ProsperoEden's own, with this shortcut's id and name. ProsperoEden
+// runs inside the shortcut's app (forwarder/tile.c), so the shortcut asks the system for what
+// ProsperoEden asks: its memory (kernel.flexibleMemorySize), the large direct memory pool and
+// 120 Hz output (attribute3) and its download data. The values of 1.005 stand in when its own
+// param.json cannot be read.
 std::string ParamJson(const std::string& id, const std::string& name) {
     const std::string number = id.substr(4);
+    Json own = Json::parse(ReadFile(AppFile("sce_sys/param.json"), 65536), nullptr, false);
+    if (!own.is_object()) own = Json::object();
+    const auto copied = [&](const char* key, Json fallback) {
+        const auto found = own.find(key);
+        // A parsed number is unsigned where the fallback is signed: numbers match numbers.
+        const bool same = found != own.end() &&
+                          (fallback.is_number_integer() ? found->is_number_integer() : found->type() == fallback.type());
+        return same ? *found : fallback;
+    };
+    Json kernel = copied("kernel", Json{{"flexibleMemorySize", 335544320}});
+    if (!kernel.contains("flexibleMemorySize") || !kernel["flexibleMemorySize"].is_number_integer())
+        kernel["flexibleMemorySize"] = 335544320;
     Json param = {
         {"ageLevel", {{"default", 0}}},
         {"applicationCategoryType", 0},
         {"applicationDrmType", "free"},
-        {"attribute", 0},
-        {"attribute2", 0},
-        {"attribute3", 524352},
+        {"attribute", copied("attribute", 0)},
+        {"attribute2", copied("attribute2", 0)},
+        {"attribute3", copied("attribute3", 4456512)},
         {"conceptId", number},
         {"contentBadgeType", 1},
         {"contentId", "UP9000-" + id + "_00-PESHORTCUT0" + number},
-        {"contentVersion", "01.000.000"},
-        {"downloadDataSize", 256},
+        {"contentVersion", copied("contentVersion", "01.000.000")},
+        {"downloadDataSize", copied("downloadDataSize", 256)},
         {"gameIntent", {{"permittedIntents", Json::array({{{"intentType", "launchActivity"}}})}}},
-        {"kernel", {{"flexibleMemorySize", 268435456}}},
+        {"kernel", kernel},
         {"localizedParameters", {{"defaultLanguage", "en-US"}, {"en-US", {{"titleName", name}}}}},
         {"masterVersion", "01.00"},
         {"pubtools", {{"creationDate", "2026-11-30 00:00:00"}, {"loudnessSnd0", "-28.00"}, {"toolVersion", "2.00"}}},
@@ -483,6 +498,35 @@ Result Remove(const std::string& id) {
     if (!SendCleaner()) result.detail = "the cleaner could not be sent; it is sent again at the next start";
     std::fprintf(stderr, "[shortcuts] remove %s: pending %s\n", id.c_str(), result.detail.c_str());
     return result;
+}
+
+void RefreshShortcuts() {
+    if (!FilesystemAccess()) return;
+    const std::string forwarder = AppFile("forwarder");
+    const std::string app = ReadFile(forwarder + "/eboot.bin", 8u << 20);
+    const std::string payload = ReadFile(forwarder + "/launch.elf", 8u << 20);
+    if (app.empty() || payload.empty()) return;
+    for (int number = FORWARDER_FIRST_NUMBER; number <= FORWARDER_LAST_NUMBER; ++number) {
+        const std::string id = IdOf(number);
+        const std::string folder = FolderOf(id);
+        if (!IsShortcut(id) || Exists(folder + "/remove.pending")) continue;
+        const Json about = Json::parse(ReadFile(folder + "/shortcut.json", 65536), nullptr, false);
+        const std::string name = Text(about, "name");
+        // Each file only when it differs: a shortcut made by an earlier version gets this one's app
+        // (which runs ProsperoEden inside the shortcut) and its param.json.
+        int changed = 0;
+        const auto update = [&](const std::string& path, const std::string& wanted) {
+            if (ReadFile(path, 8u << 20) == wanted) return true;
+            if (!WriteFile(path, wanted)) return false;
+            ++changed;
+            return true;
+        };
+        const bool ok = update(folder + "/eboot.bin", app) && update(folder + "/launch.elf", payload) &&
+                        (name.empty() || update(folder + "/sce_sys/param.json", ParamJson(id, name)));
+        if (changed || !ok)
+            std::fprintf(stderr, "[shortcuts] refresh %s: %d files updated%s\n", id.c_str(), changed,
+                         ok ? "" : ", one could not be written");
+    }
 }
 
 void ResumePendingRemovals() {

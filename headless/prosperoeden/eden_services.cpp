@@ -595,6 +595,8 @@ EdenServices::EdenServices(std::string launch_error, Eden::Multiplayer::RoomClie
         Eden::Remote::Start({Eden::ConfigFile("remote"), Eden::CoversDir(), Eden::AssetsPath("roms"),
                              Eden::AssetsPath("updates"), Eden::AssetsPath(".remote-downloads")},
                             WriteCover, ListFolder);
+    // Home screen shortcuts made by an earlier version start the way this one does.
+    Eden::Shortcuts::RefreshShortcuts();
     // A home screen shortcut removed while ProsperoEden ran last time, and still on the home screen:
     // its removal finishes once ProsperoEden closes (home_shortcuts.h).
     Eden::Shortcuts::ResumePendingRemovals();
