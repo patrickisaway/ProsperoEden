@@ -21,6 +21,7 @@
  */
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +38,9 @@
 #endif
 #ifndef FORWARDER_TARGET
 #define FORWARDER_TARGET "PPSA99008"
+#endif
+#ifndef FORWARDER_REMOVING
+#define FORWARDER_REMOVING "/data/prosperoeden/shortcuts-removing"
 #endif
 #ifndef FORWARDER_CLEANUP_LOG
 #define FORWARDER_CLEANUP_LOG "/data/prosperoeden/logs/shortcuts.log"
@@ -235,6 +239,23 @@ static int cleanup(void)
         struct stat st;
         if (lstat(marker, &st) != 0)
             continue;
+        /* Out of /data/homebrew first: ShadowMountPlus watches it, and installed the title again
+         * from its folder as soon as it was uninstalled. The folder waits in ProsperoEden's data
+         * (the same filesystem, so a rename) while the title is uninstalled. */
+        char parked[256];
+        snprintf(parked, sizeof parked, FORWARDER_REMOVING "/PPSA%05d", number);
+        mkdir(FORWARDER_REMOVING, 0777);
+        struct stat old;
+        if (lstat(parked, &old) == 0 && S_ISDIR(old.st_mode))
+            remove_tree(parked, old.st_dev);
+        if (rename(folder, parked) != 0)
+        {
+            if (log)
+                fprintf(log, "cleanup PPSA%05d: could not move the folder out (errno %d); kept for the next time\n",
+                        number, errno);
+            left++;
+            continue;
+        }
         snprintf(body, sizeof body, "{\"title_id\":\"PPSA%05d\"}", number);
         int done = 0;
         for (int attempt = 0; attempt < 5 && !done; attempt++)
@@ -243,23 +264,26 @@ static int cleanup(void)
             if (!done)
                 sleep(2);
         }
-        /* Kept when refused: a folder deleted under an installed title leaves a tile that starts
-         * nothing. ProsperoEden sends this again at its next start while a marker is left. (A
-         * shortcut that was never installed has no marker: home_shortcuts.cpp deletes it at once.) */
+        /* Put back when refused: a folder deleted under an installed title leaves a tile that
+         * starts nothing. ProsperoEden sends this again at its next start while a marker is left.
+         * (A shortcut that was never installed has no marker: home_shortcuts.cpp deletes it at
+         * once.) */
         if (!done)
         {
             const char *head = strstr(answer, "\r\n\r\n");
+            const int back = rename(parked, folder) == 0;
             if (log)
-                fprintf(log, "cleanup PPSA%05d: uninstall not done (%s); kept for the next time\n", number,
-                        head ? head + 4 : "ShadowMountPlus does not answer");
+                fprintf(log, "cleanup PPSA%05d: uninstall not done (%s); %s\n", number,
+                        head ? head + 4 : "ShadowMountPlus does not answer",
+                        back ? "kept for the next time" : "the folder could not be put back");
             left++;
             continue;
         }
         if (log)
             fprintf(log, "cleanup PPSA%05d: uninstalled\n", number);
         struct stat top;
-        if (lstat(folder, &top) == 0 && S_ISDIR(top.st_mode))
-            remove_tree(folder, top.st_dev);
+        if (lstat(parked, &top) == 0 && S_ISDIR(top.st_mode))
+            remove_tree(parked, top.st_dev);
         if (log)
             fprintf(log, "cleanup PPSA%05d: folder removed\n", number);
     }

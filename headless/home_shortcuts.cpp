@@ -375,7 +375,9 @@ std::string Find(const std::string& rom) {
     if (rom.empty() || !FilesystemAccess()) return {};
     for (int number = FORWARDER_FIRST_NUMBER; number <= FORWARDER_LAST_NUMBER; ++number) {
         const std::string id = IdOf(number);
-        if (!IsShortcut(id) || Exists(FolderOf(id) + "/remove.pending")) continue;
+        // One waiting for its removal counts too: making it again takes the removal back instead of
+        // putting a second tile for the game on the home screen.
+        if (!IsShortcut(id)) continue;
         const Json about = Json::parse(ReadFile(FolderOf(id) + "/shortcut.json", 65536), nullptr, false);
         if (Text(about, "rom") == rom) return id;
     }
@@ -396,6 +398,12 @@ Result Create(const std::string& name, const std::string& rom, const std::string
     }
     if (const std::string existing = Find(rom); !existing.empty()) {
         result.id = existing;
+        const std::string marker = FolderOf(existing) + "/remove.pending";
+        if (Exists(marker) && unlink(marker.c_str()) != 0) {
+            result.outcome = Outcome::write_failed;
+            result.detail = marker + ": " + std::strerror(errno);
+        }
+        std::fprintf(stderr, "[shortcuts] create for %s: %s already there\n", rom.c_str(), existing.c_str());
         return result;
     }
     const Known known = AskKnown();
@@ -505,11 +513,16 @@ void RefreshShortcuts() {
     const std::string forwarder = AppFile("forwarder");
     const std::string app = ReadFile(forwarder + "/eboot.bin", 8u << 20);
     const std::string payload = ReadFile(forwarder + "/launch.elf", 8u << 20);
-    if (app.empty() || payload.empty()) return;
+    if (app.empty() || payload.empty()) {
+        std::fprintf(stderr, "[shortcuts] refresh: %s is incomplete\n", forwarder.c_str());
+        return;
+    }
+    int shortcuts = 0, updated = 0, failed = 0;
     for (int number = FORWARDER_FIRST_NUMBER; number <= FORWARDER_LAST_NUMBER; ++number) {
         const std::string id = IdOf(number);
         const std::string folder = FolderOf(id);
         if (!IsShortcut(id) || Exists(folder + "/remove.pending")) continue;
+        ++shortcuts;
         const Json about = Json::parse(ReadFile(folder + "/shortcut.json", 65536), nullptr, false);
         const std::string name = Text(about, "name");
         // Each file only when it differs: a shortcut made by an earlier version gets this one's app
@@ -523,10 +536,13 @@ void RefreshShortcuts() {
         };
         const bool ok = update(folder + "/eboot.bin", app) && update(folder + "/launch.elf", payload) &&
                         (name.empty() || update(folder + "/sce_sys/param.json", ParamJson(id, name)));
+        if (changed) ++updated;
+        if (!ok) ++failed;
         if (changed || !ok)
             std::fprintf(stderr, "[shortcuts] refresh %s: %d files updated%s\n", id.c_str(), changed,
                          ok ? "" : ", one could not be written");
     }
+    std::fprintf(stderr, "[shortcuts] refresh: %d shortcuts, %d updated, %d failed\n", shortcuts, updated, failed);
 }
 
 void ResumePendingRemovals() {

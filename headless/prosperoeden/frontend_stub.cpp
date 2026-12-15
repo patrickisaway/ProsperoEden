@@ -9,4 +9,4 @@ std::string SelectProsperoEdenGame(const std::string&) {
     return {};
 }
 
-void PrepareForwardedLoadingScene() {}
+void PrepareForwardedStart() {}

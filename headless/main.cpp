@@ -576,7 +576,7 @@ int main(int argc, char** argv) {
             forwarded_session = true;
             selected_game = std::exchange(forwarded_game, {});
             Eden::BootTrace::Line("starting the forwarded game");
-            PrepareForwardedLoadingScene();
+            PrepareForwardedStart();
         } else if (forwarded_session && forwarded.exit_after_game && launch_error.empty()) {
             Eden::Report("exit", "Forwarded game ended");
             return 0;

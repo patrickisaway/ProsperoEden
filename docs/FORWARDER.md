@@ -34,7 +34,12 @@ game files folder moves, as long as the game is in `roms/` there under the same 
 In the same place, press Cross on **Remove shortcut**, then Cross again. ShadowMountPlus cannot
 uninstall a title while a game runs, and ProsperoEden is one: the tile leaves the home screen once
 ProsperoEden is closed. A shortcut made in the same session, not yet on the home screen, is removed
-at once.
+at once. Making the shortcut again before ProsperoEden is closed takes the removal back.
+
+Remove shortcuts here, not with the home screen's **Delete**: ShadowMountPlus installs every folder
+in `/data/homebrew` again, so a tile deleted from the home screen comes back while its folder is
+there. Deleting the folder by hand while the tile is installed leaves a tile that starts nothing;
+such a tile can then be deleted from the home screen.
 
 ## How it works
 
@@ -62,14 +67,16 @@ title, so it writes its own id into the payload, sends it to the ELF loader on p
 The payload waits for the tile to close, then starts ProsperoEden (`PPSA99008`) with the same
 arguments. Each writes what it did to `tile.log` and `launch.log` in the shortcut's folder.
 
-Each time the launcher opens, shortcuts made by an earlier version get this version's app, payload
-and `param.json`.
+Each time the launcher opens, and each time a shortcut starts ProsperoEden through the payload,
+shortcuts made by an earlier version get this version's app, payload and `param.json`
+(`[shortcuts] refresh` in `stderr.log`).
 
 A removal that has to wait is marked with `remove.pending` in the shortcut's folder. ProsperoEden
-sends the same payload with its own id: it waits for ProsperoEden to close, then asks
-ShadowMountPlus to uninstall each marked shortcut and deletes its folder
-(`/data/prosperoeden/logs/shortcuts.log`). A marker left behind is picked up the next time
-ProsperoEden opens.
+sends the same payload with its own id: it waits for ProsperoEden to close, then, for each marked
+shortcut, moves its folder out of `/data/homebrew` (to `/data/prosperoeden/shortcuts-removing`, so
+ShadowMountPlus cannot install it again), asks ShadowMountPlus to uninstall it and deletes the folder
+(`/data/prosperoeden/logs/shortcuts.log`). When the uninstall is refused, the folder goes back, and
+the marker left behind is picked up the next time ProsperoEden opens.
 
 The tile and its payload are adapted from the Game Forwarder of Mihawk's
 [PS5 RetroArch](https://github.com/mihawk-99/PS5_RetroArch).

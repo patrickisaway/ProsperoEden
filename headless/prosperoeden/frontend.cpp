@@ -11,6 +11,7 @@
 #include "boot_trace.h"
 #include "diagnostics.h"
 #include "eden_services.h"
+#include "home_shortcuts.h"
 #include "update_notice.h"
 #include "pe/audio/sounds.hpp"
 #include "pe/core/file.hpp"
@@ -456,7 +457,11 @@ std::string SelectProsperoEdenGame(Eden::Multiplayer::RoomClient& rooms, const s
     return RunApp(launch_error, std::exchange(first_start, false), rooms);
 }
 
-void PrepareForwardedLoadingScene() {
+void PrepareForwardedStart() {
+    // Started by a shortcut's payload, ProsperoEden runs as itself and the shortcut has closed: a
+    // shortcut made or refreshed by an earlier version gets this version's app now, so its next
+    // start runs inside the shortcut. Inside a shortcut (its forward.txt in /app0), none is touched.
+    if (!Eden::FileExists("/app0/forward.txt")) Eden::Shortcuts::RefreshShortcuts();
     // A game started from a home screen shortcut skips the launcher; its loading screen is still
     // the chosen theme's (the Switch theme's: the console's own game start).
     auto scene = pe::ui::active_loading_scene(Eden::LoadPreferences().theme, Eden::kDataDir, Eden::AppFile("ui"));
