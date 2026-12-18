@@ -197,7 +197,7 @@ static void remove_tree(const char *path, dev_t device)
             char child[512];
             snprintf(child, sizeof child, "%s/%s", path, entry->d_name);
             struct stat st;
-            if (lstat(child, &st) != 0)
+            if (stat(child, &st) != 0)
                 continue;
             if (!S_ISDIR(st.st_mode))
                 unlink(child);
@@ -237,7 +237,7 @@ static int cleanup(void)
         snprintf(folder, sizeof folder, FORWARDER_HOMEBREW "/PPSA%05d", number);
         snprintf(marker, sizeof marker, "%s/remove.pending", folder);
         struct stat st;
-        if (lstat(marker, &st) != 0)
+        if (stat(marker, &st) != 0)
             continue;
         /* Out of /data/homebrew first: ShadowMountPlus watches it, and installed the title again
          * from its folder as soon as it was uninstalled. The folder waits in ProsperoEden's data
@@ -246,7 +246,7 @@ static int cleanup(void)
         snprintf(parked, sizeof parked, FORWARDER_REMOVING "/PPSA%05d", number);
         mkdir(FORWARDER_REMOVING, 0777);
         struct stat old;
-        if (lstat(parked, &old) == 0 && S_ISDIR(old.st_mode))
+        if (stat(parked, &old) == 0 && S_ISDIR(old.st_mode))
             remove_tree(parked, old.st_dev);
         if (rename(folder, parked) != 0)
         {
@@ -282,7 +282,7 @@ static int cleanup(void)
         if (log)
             fprintf(log, "cleanup PPSA%05d: uninstalled\n", number);
         struct stat top;
-        if (lstat(parked, &top) == 0 && S_ISDIR(top.st_mode))
+        if (stat(parked, &top) == 0 && S_ISDIR(top.st_mode))
             remove_tree(parked, top.st_dev);
         if (log)
             fprintf(log, "cleanup PPSA%05d: folder removed\n", number);

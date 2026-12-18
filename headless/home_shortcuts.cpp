@@ -50,10 +50,26 @@ constexpr int kIconSize = 512;
 
 // ---- files ------------------------------------------------------------------------------------
 
-bool Exists(const std::string& path) {
+// What is at a path: 0 nothing, 1 a file, 2 a folder. lstat is not used: on the console, in
+// ProsperoEden's process, it answered that no shortcut folder existed while /data/homebrew listed
+// them, so no shortcut was ever found (none refreshed, removed or recognised in the Library). stat
+// answers as the rest of the app relies on; open and opendir decide when even it does not.
+int Kind(const std::string& path, dev_t* device = nullptr) {
     struct stat info {};
-    return lstat(path.c_str(), &info) == 0;
+    if (stat(path.c_str(), &info) == 0) {
+        if (device) *device = info.st_dev;
+        return S_ISDIR(info.st_mode) ? 2 : 1;
+    }
+    if (DIR* dir = opendir(path.c_str())) {
+        closedir(dir);
+        return 2;
+    }
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
 }
+bool Exists(const std::string& path) { return Kind(path) != 0; }
 
 std::string ReadFile(const std::string& path, std::size_t limit) {
     std::string out;
@@ -93,8 +109,8 @@ bool CopyFile(const std::string& from, const std::string& to) {
 
 // A shortcut's folder and what is in it; no other file system is entered.
 void RemoveTree(const std::string& path) {
-    struct stat top {};
-    if (lstat(path.c_str(), &top) != 0 || !S_ISDIR(top.st_mode)) return;
+    dev_t top = 0;
+    if (Kind(path, &top) != 2) return;
     std::vector<std::string> names;
     if (DIR* dir = opendir(path.c_str())) {
         while (const dirent* entry = readdir(dir))
@@ -104,11 +120,11 @@ void RemoveTree(const std::string& path) {
     }
     for (const auto& name : names) {
         const std::string child = path + '/' + name;
-        struct stat info {};
-        if (lstat(child.c_str(), &info) != 0) continue;
-        if (!S_ISDIR(info.st_mode))
+        dev_t device = 0;
+        const int kind = Kind(child, &device);
+        if (kind == 1)
             unlink(child.c_str());
-        else if (info.st_dev == top.st_dev)
+        else if (kind == 2 && (device == top || device == 0 || top == 0))
             RemoveTree(child);
     }
     rmdir(path.c_str());
@@ -573,6 +589,23 @@ void RefreshShortcuts() {
         }
         std::fprintf(stderr, "[shortcuts] refresh: %s %s (errno %d), %d PPSA998xx entries listed\n", kHomebrew,
                      dir ? "opened" : "not opened", error, entries);
+        // Listed but not found: what each way of looking answers for the first one.
+        if (DIR* again = opendir(kHomebrew)) {
+            while (const dirent* entry = readdir(again)) {
+                if (std::strncmp(entry->d_name, "PPSA998", 7) != 0) continue;
+                const std::string path = std::string{kHomebrew} + "/" + entry->d_name;
+                struct stat info {};
+                const int by_stat = stat(path.c_str(), &info) == 0 ? 0 : errno;
+                const int by_lstat = lstat(path.c_str(), &info) == 0 ? 0 : errno;
+                DIR* inside = opendir(path.c_str());
+                const int by_opendir = inside ? 0 : errno;
+                if (inside) closedir(inside);
+                std::fprintf(stderr, "[shortcuts] refresh: %s listed; stat errno %d, lstat errno %d, opendir errno %d\n",
+                             entry->d_name, by_stat, by_lstat, by_opendir);
+                break;
+            }
+            closedir(again);
+        }
     }
     std::fprintf(stderr, "[shortcuts] refresh: %d folders, %d shortcuts, %d updated, %d failed\n", seen, shortcuts,
                  updated, failed);
