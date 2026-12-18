@@ -517,20 +517,40 @@ void RefreshShortcuts() {
         std::fprintf(stderr, "[shortcuts] refresh: %s is incomplete\n", forwarder.c_str());
         return;
     }
-    int shortcuts = 0, updated = 0, failed = 0;
+    // Every folder of the range that one of ours made: shortcut.json, or else the forward.txt it
+    // starts from. One waiting for its removal too, since a removal ShadowMountPlus kept undoing can
+    // wait a long time, and its app is the one that runs until then. Each folder says in the log
+    // what it holds, so a shortcut left out can be told from one that is not there.
+    int seen = 0, shortcuts = 0, updated = 0, failed = 0;
     for (int number = FORWARDER_FIRST_NUMBER; number <= FORWARDER_LAST_NUMBER; ++number) {
         const std::string id = IdOf(number);
         const std::string folder = FolderOf(id);
-        if (!IsShortcut(id) || Exists(folder + "/remove.pending")) continue;
+        if (!Exists(folder)) continue;
+        ++seen;
+        const bool about_file = Exists(folder + "/shortcut.json"), forward = Exists(folder + "/forward.txt");
+        const bool pending = Exists(folder + "/remove.pending");
+        std::fprintf(stderr, "[shortcuts] refresh %s: shortcut.json %s, forward.txt %s, remove.pending %s\n", id.c_str(),
+                     about_file ? "yes" : "no", forward ? "yes" : "no", pending ? "yes" : "no");
+        if (!about_file && !forward) continue;
         ++shortcuts;
         const Json about = Json::parse(ReadFile(folder + "/shortcut.json", 65536), nullptr, false);
-        const std::string name = Text(about, "name");
+        std::string name = Text(about, "name");
+        if (name.empty()) {
+            // The name the home screen shows, from the shortcut's own param.json.
+            const Json param = Json::parse(ReadFile(folder + "/sce_sys/param.json", 65536), nullptr, false);
+            if (param.is_object() && param.contains("localizedParameters") && param["localizedParameters"].is_object())
+                name = Text(param["localizedParameters"].value("en-US", Json::object()), "titleName");
+        }
         // Each file only when it differs: a shortcut made by an earlier version gets this one's app
         // (which runs ProsperoEden inside the shortcut) and its param.json.
         int changed = 0;
         const auto update = [&](const std::string& path, const std::string& wanted) {
             if (ReadFile(path, 8u << 20) == wanted) return true;
-            if (!WriteFile(path, wanted)) return false;
+            if (!WriteFile(path, wanted)) {
+                std::fprintf(stderr, "[shortcuts] refresh %s: %s not written: %s\n", id.c_str(), path.c_str(),
+                             std::strerror(errno));
+                return false;
+            }
             ++changed;
             return true;
         };
@@ -538,11 +558,24 @@ void RefreshShortcuts() {
                         (name.empty() || update(folder + "/sce_sys/param.json", ParamJson(id, name)));
         if (changed) ++updated;
         if (!ok) ++failed;
-        if (changed || !ok)
-            std::fprintf(stderr, "[shortcuts] refresh %s: %d files updated%s\n", id.c_str(), changed,
-                         ok ? "" : ", one could not be written");
+        std::fprintf(stderr, "[shortcuts] refresh %s: %d files updated%s\n", id.c_str(), changed,
+                     ok ? "" : ", one could not be written");
     }
-    std::fprintf(stderr, "[shortcuts] refresh: %d shortcuts, %d updated, %d failed\n", shortcuts, updated, failed);
+    if (seen == 0) {
+        // None seen: whether this process can read /data/homebrew at all.
+        DIR* dir = opendir(kHomebrew);
+        const int error = dir ? 0 : errno;
+        int entries = 0;
+        if (dir) {
+            while (const dirent* entry = readdir(dir))
+                if (std::strncmp(entry->d_name, "PPSA998", 7) == 0) ++entries;
+            closedir(dir);
+        }
+        std::fprintf(stderr, "[shortcuts] refresh: %s %s (errno %d), %d PPSA998xx entries listed\n", kHomebrew,
+                     dir ? "opened" : "not opened", error, entries);
+    }
+    std::fprintf(stderr, "[shortcuts] refresh: %d folders, %d shortcuts, %d updated, %d failed\n", seen, shortcuts,
+                 updated, failed);
 }
 
 void ResumePendingRemovals() {
