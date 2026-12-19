@@ -44,15 +44,12 @@ inline constexpr const char* kMountedAppDir = "/system_ex/app/PPSA99008";
 // The app's own files (eboot, ui/, development markers): /app0 while it is still mounted (some
 // kinds of filesystem access keep it), else the PS5's mount of the running app, else the usual
 // install folder. The mount follows ShadowMountPlus: an app on a USB drive is found there although
-// /data/homebrew may hold nothing or an older copy. Started from a home screen shortcut,
-// ProsperoEden runs inside the shortcut's app, and /app0 is the shortcut's folder (its forward.txt
-// says so): its own files are then in the others.
+// /data/homebrew may hold nothing or an older copy.
 inline const std::string& AppDir() {
     static const std::string directory = [] {
         if (!FilesystemAccess()) return std::string{"/app0"};
         for (const char* candidate : {"/app0", kMountedAppDir, kInstallDir, "/mnt/sandbox/PPSA99008_000/app0"})
-            if (FileExists(std::string{candidate} + "/eboot.bin") && !FileExists(std::string{candidate} + "/forward.txt"))
-                return std::string{candidate};
+            if (FileExists(std::string{candidate} + "/eboot.bin")) return std::string{candidate};
         return std::string{kInstallDir};
     }();
     return directory;

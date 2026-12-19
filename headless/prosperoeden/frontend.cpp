@@ -458,10 +458,9 @@ std::string SelectProsperoEdenGame(Eden::Multiplayer::RoomClient& rooms, const s
 }
 
 void PrepareForwardedStart() {
-    // Started by a shortcut's payload, ProsperoEden runs as itself and the shortcut has closed: a
-    // shortcut made or refreshed by an earlier version gets this version's app now, so its next
-    // start runs inside the shortcut. Inside a shortcut (its forward.txt in /app0), none is touched.
-    if (!Eden::FileExists("/app0/forward.txt")) Eden::Shortcuts::RefreshShortcuts();
+    // Started by a shortcut's payload: the shortcut has closed, so the shortcuts can be brought up
+    // to this version's app (a shortcut made by another version starts the way this one does).
+    Eden::Shortcuts::RefreshShortcuts();
     // A game started from a home screen shortcut skips the launcher; its loading screen is still
     // the chosen theme's (the Switch theme's: the console's own game start).
     auto scene = pe::ui::active_loading_scene(Eden::LoadPreferences().theme, Eden::kDataDir, Eden::AppFile("ui"));

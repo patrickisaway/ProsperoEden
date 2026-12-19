@@ -2,9 +2,9 @@
 
 A game can have a tile of its own on the PS5's home screen, with its name and cover, that starts
 it directly, as a PS5 game starts: no launcher on the way, and back to the home screen when the
-game ends. While it plays, the console shows the shortcut as the running game, so closing the
-shortcut from the home screen closes the game. Its loading screen is the chosen theme's (with the
-Switch theme, the console's own game start).
+game ends. The shortcut opens ProsperoEden, so the console shows ProsperoEden as the running app.
+The game's loading screen is the chosen theme's (with the Switch theme, the console's own game
+start).
 
 ## Making a shortcut
 
@@ -17,11 +17,8 @@ It needs:
 - **[ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) 1.7 or later**, with its API
   turned on (`api_enabled=1`, the default). ShadowMountPlus puts the tile on the home screen: it
   installs it once no game runs, which is why the tile appears only after ProsperoEden is closed.
-- A jailbreak that lets homebrew apps read `/data` (ProsperoEden's log then says
-  `elevation=existing`), for the game to run inside the shortcut. Without it, the shortcut hands the
-  launch to ProsperoEden's own title through the **ELF loader on TCP port 9021**, which ProsperoEden
-  already needs, and the console shows ProsperoEden as the running game (see
-  [How it works](#how-it-works)).
+- The **ELF loader on TCP port 9021**, which ProsperoEden already needs. The tile hands the launch
+  to a small payload through it (see [How it works](#how-it-works)).
 - Filesystem access (ProsperoEden says when it has none), since the tile is written to
   `/data/homebrew`.
 
@@ -49,23 +46,15 @@ kept for shortcuts), made from the package's `forwarder/` folder:
 | File | What it is |
 | --- | --- |
 | `eboot.bin` | The tile's app (`headless/forwarder/tile.c`). |
-| `launch.elf` | The launch payload (`headless/forwarder/launch.c`), for when the game cannot run inside the shortcut. |
-| `sce_sys/param.json`, `sce_sys/icon0.png` | The tile's id, name and icon (the game's cover, 512 x 512), and ProsperoEden's own memory and display settings. |
+| `launch.elf` | The launch payload (`headless/forwarder/launch.c`). |
+| `sce_sys/param.json`, `sce_sys/icon0.png` | The tile's id, name and icon (the game's cover, 512 x 512). |
 | `forward.txt` | The arguments ProsperoEden gets, one a line (see [Arguments](#arguments)). |
 | `shortcut.json` | Which game it is, for the Library. A folder without it is never changed or removed by ProsperoEden. |
 
-The tile runs ProsperoEden inside its own app: `sceSystemServiceLoadExec` puts ProsperoEden's
-`eboot.bin` (`/data/homebrew/PPSA99008`, else its ShadowMountPlus mount) in the tile's process with
-the arguments in `forward.txt`. The console still sees the shortcut's title, so it is the shortcut
-that shows as running and that the home screen closes. ProsperoEden finds its own files outside the
-shortcut's folder (which it tells apart by its `forward.txt`), and its settings, saves and shader
-caches are the same as when it is opened on its own.
-
-When that cannot be done (ProsperoEden's eboot cannot be read from the shortcut, or the system does
-not take it within ten seconds), the tile falls back to its earlier way: a title cannot start another
-title, so it writes its own id into the payload, sends it to the ELF loader on port 9021 and closes.
-The payload waits for the tile to close, then starts ProsperoEden (`PPSA99008`) with the same
-arguments. Each writes what it did to `tile.log` and `launch.log` in the shortcut's folder.
+A title cannot start another title, so the tile writes its own id into the payload, sends it to
+the ELF loader on port 9021 and closes. The payload waits for the tile to close, then starts
+ProsperoEden (`PPSA99008`) with the arguments in `forward.txt`. Each writes what it did to
+`tile.log` and `launch.log` in the shortcut's folder.
 
 Each time the launcher opens, and each time a shortcut starts ProsperoEden through the payload,
 shortcuts made by an earlier version get this version's app, payload and `param.json`

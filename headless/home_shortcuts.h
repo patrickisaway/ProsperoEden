@@ -51,8 +51,8 @@ Result Remove(const std::string& id);
 
 // Sends the cleaner payload once, if a removal waits for ProsperoEden to close (a marker left by an
 // earlier session). Cheap when there is none; called when the launcher opens.
-// Brings every shortcut's app, payload and param.json up to this version's (an update changes
-// how a shortcut starts). Only from the launcher: never while a shortcut runs ProsperoEden.
+// Brings every shortcut's app, payload and param.json up to this version's (an update can change
+// how a shortcut starts).
 void RefreshShortcuts();
 void ResumePendingRemovals();
 

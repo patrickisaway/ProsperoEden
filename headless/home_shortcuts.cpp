@@ -243,39 +243,24 @@ Known AskKnown() {
 
 // ---- what a shortcut holds -------------------------------------------------------------------
 
-// The shortcut's param.json: ProsperoEden's own, with this shortcut's id and name. ProsperoEden
-// runs inside the shortcut's app (forwarder/tile.c), so the shortcut asks the system for what
-// ProsperoEden asks: its memory (kernel.flexibleMemorySize), the large direct memory pool and
-// 120 Hz output (attribute3) and its download data. The values of 1.005 stand in when its own
-// param.json cannot be read.
+// The shortcut's param.json: ProsperoEden's own fields, with this shortcut's id and name, as PS5
+// RetroArch's shortcuts carry them on the console.
 std::string ParamJson(const std::string& id, const std::string& name) {
     const std::string number = id.substr(4);
-    Json own = Json::parse(ReadFile(AppFile("sce_sys/param.json"), 65536), nullptr, false);
-    if (!own.is_object()) own = Json::object();
-    const auto copied = [&](const char* key, Json fallback) {
-        const auto found = own.find(key);
-        // A parsed number is unsigned where the fallback is signed: numbers match numbers.
-        const bool same = found != own.end() &&
-                          (fallback.is_number_integer() ? found->is_number_integer() : found->type() == fallback.type());
-        return same ? *found : fallback;
-    };
-    Json kernel = copied("kernel", Json{{"flexibleMemorySize", 335544320}});
-    if (!kernel.contains("flexibleMemorySize") || !kernel["flexibleMemorySize"].is_number_integer())
-        kernel["flexibleMemorySize"] = 335544320;
     Json param = {
         {"ageLevel", {{"default", 0}}},
         {"applicationCategoryType", 0},
         {"applicationDrmType", "free"},
-        {"attribute", copied("attribute", 0)},
-        {"attribute2", copied("attribute2", 0)},
-        {"attribute3", copied("attribute3", 4456512)},
+        {"attribute", 0},
+        {"attribute2", 0},
+        {"attribute3", 524352},
         {"conceptId", number},
         {"contentBadgeType", 1},
         {"contentId", "UP9000-" + id + "_00-PESHORTCUT0" + number},
-        {"contentVersion", copied("contentVersion", "01.000.000")},
-        {"downloadDataSize", copied("downloadDataSize", 256)},
+        {"contentVersion", "01.000.000"},
+        {"downloadDataSize", 256},
         {"gameIntent", {{"permittedIntents", Json::array({{{"intentType", "launchActivity"}}})}}},
-        {"kernel", kernel},
+        {"kernel", {{"flexibleMemorySize", 268435456}}},
         {"localizedParameters", {{"defaultLanguage", "en-US"}, {"en-US", {{"titleName", name}}}}},
         {"masterVersion", "01.00"},
         {"pubtools", {{"creationDate", "2026-11-30 00:00:00"}, {"loudnessSnd0", "-28.00"}, {"toolVersion", "2.00"}}},
@@ -557,8 +542,8 @@ void RefreshShortcuts() {
             if (param.is_object() && param.contains("localizedParameters") && param["localizedParameters"].is_object())
                 name = Text(param["localizedParameters"].value("en-US", Json::object()), "titleName");
         }
-        // Each file only when it differs: a shortcut made by an earlier version gets this one's app
-        // (which runs ProsperoEden inside the shortcut) and its param.json.
+        // Each file only when it differs: a shortcut made by another version gets this one's app,
+        // payload and param.json.
         int changed = 0;
         const auto update = [&](const std::string& path, const std::string& wanted) {
             if (ReadFile(path, 8u << 20) == wanted) return true;
